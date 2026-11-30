@@ -68,6 +68,7 @@ jobs:
           sudo python3 tests/unit/test_expired_node_pilot.py
           sudo python3 tests/unit/test_expired_pilot_installer.py
           sudo bash tests/unit/test_xui_artifact_custody.sh
+          sudo bash tests/unit/test_xui_pinned_release.sh
           sudo python3 -I -B - <<'PY'
           # owner-native-wrapper-begin
           import os, pathlib, stat, subprocess, sys, tempfile

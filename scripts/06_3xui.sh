@@ -6,6 +6,12 @@ XUI_MANAGER_BIN="${XUI_MANAGER_BIN:-/usr/bin/x-ui}"
 XUI_HOME="${XUI_HOME:-/usr/local/x-ui}"
 XUI_RUNTIME_BIN="${XUI_RUNTIME_BIN:-/usr/local/x-ui/x-ui}"
 XUI_SERVICE="${XUI_SERVICE:-x-ui}"
+XUI_RELEASE_ARCHIVE="${XUI_RELEASE_ARCHIVE:-}"
+XUI_RELEASE_ARCHIVE_SHA256="${XUI_RELEASE_ARCHIVE_SHA256:-}"
+XUI_PANEL_SHA256="${XUI_PANEL_SHA256:-}"
+XUI_XRAY_SHA256="${XUI_XRAY_SHA256:-}"
+XUI_REQUIRE_PINNED_RELEASE="${XUI_REQUIRE_PINNED_RELEASE:-false}"
+WM_XUI_IMPORTER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/tools/import_pinned_xui_release.py"
 XUI_DB_CANDIDATES=(
   "/etc/x-ui/x-ui.db"
   "/usr/local/x-ui/bin/x-ui.db"
@@ -77,7 +83,33 @@ wm_extract_xui_release_archive() {
   esac
 }
 
+wm_xui_pinned_requested() {
+  [[ "$XUI_REQUIRE_PINNED_RELEASE" != "false" || -n "$XUI_RELEASE_ARCHIVE$XUI_RELEASE_ARCHIVE_SHA256$XUI_PANEL_SHA256$XUI_XRAY_SHA256" ]]
+}
+
+wm_assert_xui_pinned_request() {
+  [[ "$XUI_REQUIRE_PINNED_RELEASE" == "true" || "$XUI_REQUIRE_PINNED_RELEASE" == "false" ]] || wm_fail "Invalid pinned release mode"
+  [[ "$XUI_RELEASE_ARCHIVE" == /* && -n "$XUI_RELEASE_ARCHIVE" ]] || wm_fail "Pinned release archive is required"
+  [[ "$XUI_RELEASE_ARCHIVE_SHA256" =~ ^[a-f0-9]{64}$ && "$XUI_PANEL_SHA256" =~ ^[a-f0-9]{64}$ && "$XUI_XRAY_SHA256" =~ ^[a-f0-9]{64}$ ]] || wm_fail "Complete pinned release hashes are required"
+  [[ "$(wm_detect_xui_arch)" == "amd64" ]] || wm_fail "Pinned local release requires linux-amd64"
+}
+
+wm_assert_xui_pinned_installed() {
+  wm_assert_xui_pinned_request
+  local panel core
+  panel="$(sha256sum -- "$XUI_RUNTIME_BIN" | awk '{print $1}')" || wm_fail "Could not verify installed panel"
+  core="$(sha256sum -- "$XUI_HOME/bin/xray-linux-amd64" | awk '{print $1}')" || wm_fail "Could not verify installed Xray"
+  [[ "$panel" == "$XUI_PANEL_SHA256" && "$core" == "$XUI_XRAY_SHA256" ]] || wm_fail "Installed panel/Xray differ from pinned release"
+}
+
 wm_download_latest_xui_release() {
+  if wm_xui_pinned_requested; then
+    wm_assert_xui_pinned_request
+    python3 "$WM_XUI_IMPORTER" --archive "$XUI_RELEASE_ARCHIVE" \
+      --archive-sha256 "$XUI_RELEASE_ARCHIVE_SHA256" --panel-sha256 "$XUI_PANEL_SHA256" \
+      --core-sha256 "$XUI_XRAY_SHA256" || wm_fail "Pinned local release import refused"
+    return 0
+  fi
   local arch release_json asset_url tag workdir archive
   arch="$(wm_detect_xui_arch)"
   wm_info "Resolving latest stable 3X-UI release for linux-${arch}" >&2
@@ -155,6 +187,9 @@ wm_install_xui_files_from_release() {
 
   wm_info "Installing 3X-UI files from $src_dir"
   wm_install_xui_release_tree "$src_dir"
+  if wm_xui_pinned_requested; then
+    wm_assert_xui_pinned_installed
+  fi
 
   service_file="$(find "$extract_dir" -maxdepth 5 -type f \( -name 'x-ui.service' -o -name 'x-ui.service.debian' \) | head -n1)"
   if [[ -n "$service_file" ]]; then
@@ -356,9 +391,17 @@ PY
 }
 
 wm_install_3xui() {
-  wm_info "Installing 3X-UI from latest stable release"
+  if wm_xui_pinned_requested; then
+    wm_assert_xui_pinned_request
+    wm_info "Installing the pinned local 3X-UI release"
+  else
+    wm_info "Installing 3X-UI from latest stable release"
+  fi
 
   if wm_xui_panel_installed; then
+    if wm_xui_pinned_requested; then
+      wm_assert_xui_pinned_installed
+    fi
     wm_success "3X-UI panel already installed"
   else
     local result extract_dir tag
