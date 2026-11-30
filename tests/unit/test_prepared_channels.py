@@ -49,6 +49,41 @@ class PreparedChannels(unittest.TestCase):
                 "engine_instance_before": copy.deepcopy(view["engine_instance"]), "engine_instance_after": copy.deepcopy(view["engine_instance"]),
                 "effective_config_sha256": view["effective_config_sha256"]}
 
+    def test_prepared_install_keeps_panel_api_rule_first(self):
+        # prepareXraySetting/EnsureStatsRouting leaves a template unchanged only
+        # when its API rule is already first. Install must persist that preimage.
+        rules = self.initial["routing"]["rules"]
+        self.assertEqual(rules[0]["inboundTag"], ["api"])
+        self.assertEqual(rules[0]["outboundTag"], "api")
+        self.assertEqual([rule.get("ruleTag") for rule in rules[1:3]],
+                         ["wm-rule-auto-europe", "wm-guard-wm-route-auto-europe"])
+        self.assertEqual([rule for rule in rules if rule.get("ruleTag") in {"user-rule", "catch-all"}],
+                         self.template["routing"]["rules"])
+
+    def test_panel_canonical_preimage_recompiles_only_the_selected_target(self):
+        # Model the actual stored panel preimage, then exercise the real compiler
+        # used by intent/completion. A fixture-only reorder fails this contract.
+        before = copy.deepcopy(self.initial)
+        rules = before["routing"]["rules"]
+        api = next(rule for rule in rules if rule.get("outboundTag") == "api")
+        before["routing"]["rules"] = [api] + [rule for rule in rules if rule is not api]
+        original = copy.deepcopy(before)
+        self.view["effective_config_sha256"] = channels.digest(before)
+        state = self.sample(110, previous=self.sample(100))
+        compiled, binding = channels.compile_template(self.config, "route-auto-europe", self.plan,
+            before, state, now=110, runtime_view=self.view, effective_config=before)
+        expected = copy.deepcopy(before)
+        self.rule(expected)["outboundTag"] = "wm-exit-path-upcloud-v4"
+        self.assertEqual(compiled, expected)
+        self.assertEqual(binding, self.binding)
+        self.assertEqual(before, original)
+        repeated, _ = channels.compile_template(self.config, "route-auto-europe", self.plan,
+            compiled, state, now=110, runtime_view=self.view, effective_config=before)
+        self.assertEqual(repeated, compiled)
+        blocked, _ = channels.compile_template(self.config, "route-auto-europe", self.plan,
+            compiled, now=110, runtime_view=self.view, effective_config=before)
+        self.assertEqual(blocked, before)
+
     def sample(self, at, live=None, previous=None, view=None):
         values = {p["id"]: True for p in self.plan["paths"]} if live is None else live
         view = self.view if view is None else view
@@ -109,7 +144,10 @@ class PreparedChannels(unittest.TestCase):
 
     def test_initial_ipv4_ipv6_dns_block_and_sentinel_preserved(self):
         self.assertEqual(self.rule(self.initial), {"type": "field", "inboundTag": ["wm-route-auto-europe"], "outboundTag": xray.BLOCK_TAG, "ruleTag": "wm-rule-auto-europe"})
-        self.assertEqual(self.initial["routing"]["rules"][0], self.rule(self.initial))
+        self.assertEqual(self.initial["routing"]["rules"][:2], [
+            {"type": "field", "inboundTag": ["api"], "outboundTag": "api", "ruleTag": "wm-api-rule"},
+            self.rule(self.initial),
+        ])
         self.assertEqual(self.initial["routing"]["rules"][3:], self.template["routing"]["rules"])
         self.assertEqual(self.initial["outbounds"][:2], self.template["outbounds"])
         self.assertTrue(xray.validate_eu_only(self.initial))

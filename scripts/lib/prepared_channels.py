@@ -368,6 +368,15 @@ def compile_template(config, route_id, plan, template, state=None, now=None, run
     selectors = [o["tag"] for o in outbounds]
     args = (route["entry"]["inbound_tag"], route["routing"]["balancer_tag"], route["routing"]["rule_tag"])
     result = xray_template.merge_balancer(result, selectors, *args)
+    # The panel normalizes its API rule to the first position before persisting.
+    # Keep install and every reconcile on that same preimage: completion compares
+    # the whole template, while the native CAS changes only the bound selector.
+    rules = result["routing"]["rules"]
+    api_rules = [rule for rule in rules if rule.get("outboundTag") == "api"
+                 and rule.get("inboundTag") in (["api"], "api")]
+    if len(api_rules) != 1:
+        raise ValueError("one panel API routing rule required")
+    rules[:] = [api_rules[0]] + [rule for rule in rules if rule is not api_rules[0]]
     # A direct rule selects only an admitted prepared path, and observes ALL
     # backups. Block is the initial state and is independent of probe timing.
     now = int(time.time()) if now is None else now
