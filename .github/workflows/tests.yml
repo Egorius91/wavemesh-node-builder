@@ -23,6 +23,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set up pinned private helper Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: operations/private_panel_bootstrap/private-admin-helper/go.sum
       - name: Install nginx and unzip for native regressions
         run: sudo apt-get update -qq && sudo apt-get install -y nginx unzip iproute2 openssl
       - name: Python unit and E2E tests
@@ -42,6 +47,21 @@ jobs:
             PYTHONPATH="$PWD" python3 "$test"
           done
           python3 tests/e2e/test_multi_exit.py
+      - name: Private panel helper source tests and Linux build
+        working-directory: operations/private_panel_bootstrap/private-admin-helper
+        env:
+          GOTOOLCHAIN: local
+          GOENV: "off"
+          GOWORK: "off"
+          GOTELEMETRY: "off"
+          GOMAXPROCS: "2"
+          CGO_ENABLED: "0"
+        run: |
+          set -Eeuo pipefail
+          go mod verify
+          go test -p=2 -mod=readonly -count=1 -v ./...
+          go build -p=2 -mod=readonly -trimpath -buildvcs=false -o "$RUNNER_TEMP/private-admin-linux-amd64" .
+          bash -n ../native_private_bootstrap_fixture.sh
       - name: Native public Entry TLS verifier in a private network namespace
         run: sudo -n unshare --net -- /usr/bin/python3 -B tests/native/test_public_entry_tls_native.py --require-native -v
       - name: Native managed observation journal and receipt TLS
