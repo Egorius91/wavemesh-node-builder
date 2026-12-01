@@ -50,7 +50,10 @@ def unique(pairs):
     return result
 def trusted_helper_directory(operation):
     need(type(operation) is str and re.fullmatch('[a-f0-9]{64}',operation) is not None,'HELPER_OPERATION_DIGEST_REQUIRED')
-    return PurePosixPath('/usr/local/lib')/('wm-private-bootstrap-'+operation)
+    # /usr/local ancestors may belong to staff or permit group writes. Keep
+    # those existing permissions intact and require the same strict custody
+    # checks under the system library root before creating only our directory.
+    return PurePosixPath('/usr/lib')/('wm-private-bootstrap-'+operation)
 def public_error(exc):
     result=dict(exceptionType=type(exc).__name__)
     fixed_types={'FixtureStop','FlowStop','SeedFlowStop','SettingsFlowStop','RuntimeStop','UnitStop',

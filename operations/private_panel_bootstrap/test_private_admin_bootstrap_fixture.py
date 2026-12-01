@@ -52,7 +52,7 @@ class FixtureContractTests(unittest.TestCase):
 
     def test_helper_directory_avoids_shared_tmp_and_is_operation_bound(self):
         path=m.trusted_helper_directory('a'*64)
-        self.assertEqual(str(path),'/usr/local/lib/wm-private-bootstrap-'+'a'*64)
+        self.assertEqual(str(path),'/usr/lib/wm-private-bootstrap-'+'a'*64)
         for value in ('../foreign','A'*64,'a'*63,None):
             with self.assertRaises(m.FixtureStop):m.trusted_helper_directory(value)
 
