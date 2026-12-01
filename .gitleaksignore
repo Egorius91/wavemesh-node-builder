@@ -31,3 +31,5 @@ b058b05b294dc65e7472b9d4598ab186f0fd9c66:integrations/3xui-prepared-execution/so
 25f9e4ee0906a6422df6f8bf722f43b3dca0a7bf:integrations/3xui-prepared-execution/source-manifest.json:generic-api-key:24
 25f9e4ee0906a6422df6f8bf722f43b3dca0a7bf:integrations/3xui-prepared-execution/source-manifest.json:generic-api-key:26
 25f9e4ee0906a6422df6f8bf722f43b3dca0a7bf:integrations/3xui-prepared-execution/source-manifest.json:jfrog-identity-token:22
+9d1045a20012e08740b118b528443b070eafb21b:operations/private_panel_bootstrap/native_private_bootstrap_fixture.sh:jfrog-identity-token:41
+9d1045a20012e08740b118b528443b070eafb21b:operations/private_panel_bootstrap/native_private_bootstrap_fixture.py:jfrog-identity-token:26

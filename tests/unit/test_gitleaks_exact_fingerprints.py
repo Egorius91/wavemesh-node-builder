@@ -1,6 +1,8 @@
 """Only independently triaged immutable false positives are ignored."""
 from pathlib import Path
+import ast
 import importlib.util
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,6 +45,10 @@ EXPECTED = (
     '25f9e4ee0906a6422df6f8bf722f43b3dca0a7bf:integrations/3xui-prepared-execution/source-manifest.json:generic-api-key:24',
     '25f9e4ee0906a6422df6f8bf722f43b3dca0a7bf:integrations/3xui-prepared-execution/source-manifest.json:generic-api-key:26',
     '25f9e4ee0906a6422df6f8bf722f43b3dca0a7bf:integrations/3xui-prepared-execution/source-manifest.json:jfrog-identity-token:22',
+    # The same public pinned Xray digest in the private bootstrap fixture.
+    # Only the two original immutable findings are exempted, never future lines.
+    '9d1045a20012e08740b118b528443b070eafb21b:operations/private_panel_bootstrap/native_private_bootstrap_fixture.sh:jfrog-identity-token:41',
+    '9d1045a20012e08740b118b528443b070eafb21b:operations/private_panel_bootstrap/native_private_bootstrap_fixture.py:jfrog-identity-token:26',
 )
 
 
@@ -52,6 +58,18 @@ def exact_exceptions(text):
 
 
 class GitleaksExactFingerprints(unittest.TestCase):
+    def test_private_fixture_findings_are_the_public_pinned_xray_digest(self):
+        expected='a27e3f95ab6ce270956d0cecd32eda4686a811afc71c64a6a734a3dede14883e'
+        for path in ('operations/private_panel_bootstrap/native_private_bootstrap_fixture.py',
+                     'tests/native/test_stock_quota_runtime.py'):
+            tree=ast.parse((ROOT/path).read_text())
+            pins=[ast.literal_eval(node.value) for node in tree.body
+                  if isinstance(node,ast.Assign) and any(
+                      isinstance(target,ast.Name) and target.id=='XRAY_SHA' for target in node.targets)]
+            self.assertEqual(pins,[expected])
+        shell=(ROOT/'operations/private_panel_bootstrap/native_private_bootstrap_fixture.sh').read_text()
+        self.assertEqual(re.findall(r'^XUI_XRAY_SHA256=([a-f0-9]{64})$',shell,re.M),[expected])
+
     def test_exact_reviewed_fingerprints_only(self):
         exact_exceptions((ROOT/'.gitleaksignore').read_text())
 
