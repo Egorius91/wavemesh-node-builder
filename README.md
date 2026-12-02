@@ -76,6 +76,24 @@ sudo bash install.sh \
 Available themes: `auto`, `logistics`, `architecture`, `coffee`, `energy`, `legalops`,
 `studio`, `wellness`, `education`, `finance`, `gardening`.
 
+API-reference cover sites are available through the same `--site-theme` option:
+
+`video-platform-api`, `cloud-storage-api`, `live-stream-api`, `video-processing-api`,
+`audio-podcast-api`, `image-delivery-api`, `software-delivery-api`,
+`dataset-delivery-api`, `backup-archive-api`, `digital-assets-api`.
+
+For example, select `--site-theme cloud-storage-api`. These themes generate four
+static documentation pages with local SVG illustrations, functions, use cases and
+labelled request/response examples. They do not implement an API backend or a key
+request form. No photo-provider key or image download is needed. The chosen key is
+saved in `config.web_identity.theme`; repeated generation retains unrelated config
+fields and extra site files. Existing themes and the `auto` catalogue remain available.
+
+Renderer checks: `python3 -B tests/unit/test_api_site_themes.py`.
+Required Linux entrypoint checks: `python3 -B tests/unit/test_api_site_themes_shell.py`.
+Both run in the existing CI Python-test loop. Windows rendering/browser checks do
+not replace native Linux installation/update acceptance or the required PR checks.
+
 ## 3X-UI installation layer
 
 The installer now has a real 3X-UI installation layer in `scripts/06_3xui.sh`.
