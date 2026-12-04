@@ -80,6 +80,33 @@ class ApiSites(unittest.TestCase):
             self.assertFalse(self.site.exists())
         self.assertEqual(json.loads(self.config.read_bytes()),self.original)
 
+    def test_invalid_saved_state_refuses_before_creating_site_output(self):
+        for payload in (b'null',b'[]',b'{"web_identity": []}',b'{"web_identity": null}',b'{'):
+            with self.subTest(payloadKind=payload[:20]):
+                self.config.write_bytes(payload)
+                error=None
+                try:self.render()
+                except Exception as caught:error=caught
+                self.assertFalse(self.site.exists(),'invalid stored state created site output')
+                self.assertEqual(self.config.read_bytes(),payload)
+                self.assertIsInstance(error,ValueError)
+
+    def test_refused_update_preserves_site_and_stored_state(self):
+        for payload in (b'null',b'[]',b'{"web_identity": []}',b'{"web_identity": null}'):
+            with self.subTest(payloadKind=payload[:20]):
+                self.config.write_text(json.dumps(self.original),encoding='utf-8')
+                self.render()
+                (self.site/'owner-note.txt').write_text('keep',encoding='utf-8')
+                self.config.write_bytes(payload)
+                before={str(path.relative_to(self.site)):path.read_bytes() for path in self.site.rglob('*') if path.is_file()}
+                error=None
+                try:self.render('digital-assets-api')
+                except Exception as caught:error=caught
+                after={str(path.relative_to(self.site)):path.read_bytes() for path in self.site.rglob('*') if path.is_file()}
+                self.assertEqual(after,before,'refused update changed existing site')
+                self.assertEqual(self.config.read_bytes(),payload)
+                self.assertIsInstance(error,ValueError)
+
     def test_all_topics_have_subject_specific_models_and_documentation_examples(self):
         outputs=[]
         for theme,topic in m.THEMES.items():

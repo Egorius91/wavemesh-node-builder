@@ -197,12 +197,17 @@ def render(theme,brand,domain,site_dir,config_path):
     if not re.fullmatch(r'(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?',domain):raise ValueError('PUBLIC_SITE_DOMAIN_REQUIRED')
     topic=THEMES[theme];site_dir=Path(site_dir);config_path=Path(config_path)
     if not site_dir.is_absolute() or site_dir.is_symlink():raise ValueError('ABSOLUTE_SITE_DIRECTORY_REQUIRED')
+    if config_path.is_symlink():raise ValueError('API_SITE_CONFIG_SYMLINK_REFUSED')
+    config=None
+    if config_path.exists():
+        config=json.loads(config_path.read_text(encoding='utf-8'))
+        if not isinstance(config,dict):raise ValueError('API_SITE_CONFIG_OBJECT_REQUIRED')
+        if 'web_identity' in config and not isinstance(config['web_identity'],dict):
+            raise ValueError('API_SITE_CONFIG_WEB_IDENTITY_OBJECT_REQUIRED')
     for folder in (site_dir,site_dir/'assets',site_dir/'assets/img'):
         if folder.is_symlink():raise ValueError('API_SITE_SYMLINK_DIRECTORY_REFUSED')
         folder.mkdir(parents=True,exist_ok=True)
         folder.chmod(0o755)
-    if config_path.is_symlink():raise ValueError('API_SITE_CONFIG_SYMLINK_REFUSED')
-    config=json.loads(config_path.read_text(encoding='utf-8')) if config_path.exists() else None
     figure=f'<figure class="figure"><img src="assets/img/hero.svg" width="860" height="500" alt="{esc(topic["title"])}: illustrative object manifest"><figcaption><code>{esc(topic["object"])}</code> · Example model</figcaption></figure>'
     legend='<div class="legend">'+''.join(f'<span>{esc(label)}</span>' for label in topic['labels'])+'</div>'
     intro=f'<section class="hero"><span class="eyebrow">{esc(topic["title"])} / Documentation preview</span><h1>{esc(topic["heading"]).replace(chr(10),"<br>")}</h1><p class="lead">{esc(topic["summary"])}</p><div class="hero-links"><a href="services.html#example">Read the reference →</a><a href="about.html#model">Explore the model</a></div></section>'
