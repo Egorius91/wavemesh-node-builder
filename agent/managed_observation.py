@@ -118,6 +118,9 @@ def validate_manifest(value: Any) -> dict:
     for key,(low,high) in bounds.items():
         require(type(value[key]) is int and low<=value[key]<=high,'RUN_BOUND')
     require(value['cadence_seconds']<=value['max_gap_seconds']<=3*value['cadence_seconds'],'RUN_CADENCE')
+    # Even at the largest qualifying gap, N samples span only N-1 intervals.
+    require((value['max_samples']-1)*value['max_gap_seconds']>=value['required_seconds'],
+        'RUN_SAMPLE_BUDGET_CANNOT_COVER_INTERVAL')
     require(value['final_readback_seconds']>=value['cadence_seconds']+30,'FINAL_READBACK_RESERVE')
     require(value['required_seconds']+value['cadence_seconds']<=(end-start).total_seconds()
         and value['final_readback_seconds']<=(human_end-end).total_seconds(),'RUN_DOES_NOT_FIT_WINDOW')

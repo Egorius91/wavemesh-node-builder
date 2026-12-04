@@ -43,6 +43,25 @@ class ManagedObservationDecisions(unittest.TestCase):
     def sample(self,e=None,previous=None):
         return make_sample(manifest(),'d'*64,e or event(),previous,digest(previous) if previous else None,'e'*64)
 
+    def test_sample_budget_cannot_admit_an_impossible_required_interval(self):
+        for duration,budget in [(600,7),(630,7),(631,8),(86400,960)]:
+            m=manifest();m.update(required_seconds=duration,max_samples=budget)
+            if duration>=86400:
+                m.update(scope='installed_node',stop_at='2026-11-22T12:05:00.000Z',
+                         human_window_stop_at='2026-11-22T12:10:00.000Z')
+            with self.subTest(duration=duration,budget=budget),self.assertRaisesRegex(
+                    ObservationError,'^RUN_SAMPLE_BUDGET_CANNOT_COVER_INTERVAL$'):
+                validate_manifest(m)
+
+    def test_sample_budget_boundary_is_necessary_without_forcing_exact_cadence(self):
+        for duration,budget in [(600,8),(630,8),(631,9),(86400,961)]:
+            m=manifest();m.update(required_seconds=duration,max_samples=budget)
+            if duration>=86400:
+                m.update(scope='installed_node',stop_at='2026-11-22T12:05:00.000Z',
+                         human_window_stop_at='2026-11-22T12:10:00.000Z')
+            with self.subTest(duration=duration,budget=budget):
+                self.assertIs(validate_manifest(m),m)
+
     def test_actual_correlated_cycles_form_one_segment_with_no_invented_samples(self):
         first=self.sample();second=self.sample(event(30),first)
         self.assertEqual((first['sequence'],second['sequence']),(1,2))
