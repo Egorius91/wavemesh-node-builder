@@ -128,11 +128,6 @@ wm_collect_inputs() {
     read -rp "Email for Let's Encrypt (optional): " EMAIL || true
   fi
 
-  if [[ -z "${PEXELS_API_KEY:-}" ]]; then
-    read -rsp "Pexels API key for real site photos (optional, press Enter to skip): " PEXELS_API_KEY || true
-    echo
-  fi
-
   if [[ -z "${SITE_THEME:-}" || "$SITE_THEME" == "auto" ]]; then
     cat <<'EOF'
 Choose cover-site theme:
@@ -147,9 +142,19 @@ Choose cover-site theme:
   8) Education lab
   9) Finance office
  10) Gardening studio
+ 11) Video platform API
+ 12) Cloud storage API
+ 13) Live stream API
+ 14) Video processing API
+ 15) Audio and podcast API
+ 16) Image delivery API
+ 17) Software delivery API
+ 18) Dataset delivery API
+ 19) Backup archive API
+ 20) Digital assets API
 EOF
     local theme_choice
-    read -rp "Theme [0-10, default 0]: " theme_choice || true
+    read -rp "Theme [0-20, default 0]: " theme_choice || true
     case "${theme_choice:-0}" in
       0|"") SITE_THEME="auto" ;;
       1) SITE_THEME="logistics" ;;
@@ -162,14 +167,30 @@ EOF
       8) SITE_THEME="education" ;;
       9) SITE_THEME="finance" ;;
       10) SITE_THEME="gardening" ;;
+      11) SITE_THEME="video-platform-api" ;;
+      12) SITE_THEME="cloud-storage-api" ;;
+      13) SITE_THEME="live-stream-api" ;;
+      14) SITE_THEME="video-processing-api" ;;
+      15) SITE_THEME="audio-podcast-api" ;;
+      16) SITE_THEME="image-delivery-api" ;;
+      17) SITE_THEME="software-delivery-api" ;;
+      18) SITE_THEME="dataset-delivery-api" ;;
+      19) SITE_THEME="backup-archive-api" ;;
+      20) SITE_THEME="digital-assets-api" ;;
       *) wm_fail "Invalid site theme choice: ${theme_choice}" ;;
     esac
   fi
 
   case "$SITE_THEME" in
     auto|logistics|architecture|coffee|energy|legalops|studio|wellness|education|finance|gardening) ;;
+    video-platform-api|cloud-storage-api|live-stream-api|video-processing-api|audio-podcast-api|image-delivery-api|software-delivery-api|dataset-delivery-api|backup-archive-api|digital-assets-api) ;;
     *) wm_fail "Invalid --site-theme: $SITE_THEME" ;;
   esac
+
+  if [[ "$SITE_THEME" != *-api && -z "${PEXELS_API_KEY:-}" ]]; then
+    read -rsp "Pexels API key for real site photos (optional, press Enter to skip): " PEXELS_API_KEY || true
+    echo
+  fi
 
   if ! [[ "$CLIENT_COUNT" =~ ^[0-9]+$ ]] || (( CLIENT_COUNT < 1 || CLIENT_COUNT > 100 )); then
     wm_fail "--clients must be 1..100"

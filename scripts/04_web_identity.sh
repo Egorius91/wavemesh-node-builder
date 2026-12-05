@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
 
+WM_API_SITE_TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/api_site_themes.py"
+
 wm_generate_web_identity() {
   wm_info "Generating Web Identity cover site"
   mkdir -p "$WM_SITE_DIR"
+
+  case "${SITE_THEME:-auto}" in
+    video-platform-api|cloud-storage-api|live-stream-api|video-processing-api|audio-podcast-api|image-delivery-api|software-delivery-api|dataset-delivery-api|backup-archive-api|digital-assets-api)
+      DOMAIN="$DOMAIN" WEB_IDENTITY_NAME="$WEB_IDENTITY_NAME" WM_SITE_DIR="$WM_SITE_DIR" WM_CONFIG_JSON="$WM_CONFIG_JSON" SITE_THEME="$SITE_THEME" python3 "$WM_API_SITE_TOOL"
+      wm_validate_web_identity_site
+      wm_success "API reference site generated: $WM_SITE_DIR"
+      return
+      ;;
+  esac
 
   DOMAIN="$DOMAIN" WEB_IDENTITY_NAME="$WEB_IDENTITY_NAME" WM_SITE_DIR="$WM_SITE_DIR" WM_CONFIG_JSON="$WM_CONFIG_JSON" PEXELS_API_KEY="${PEXELS_API_KEY:-}" SITE_THEME="${SITE_THEME:-auto}" python3 - <<'PY'
 import hashlib
