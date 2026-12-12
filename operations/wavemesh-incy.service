@@ -1,0 +1,31 @@
+[Unit]
+Description=Validate and publish Roscom DEFAULT for INCY
+After=network-online.target nginx.service
+Wants=network-online.target
+ConditionPathExists=/etc/wavemesh-incy/config.json
+
+[Service]
+Type=oneshot
+User=wavemesh-incy
+Group=wavemesh-incy
+WorkingDirectory=/usr/local/lib/wavemesh/incy
+ExecStart=/usr/bin/python3 -B -E -s /usr/local/lib/wavemesh/incy/roscom_publisher.py --config /etc/wavemesh-incy/config.json
+StateDirectory=wavemesh-incy
+StateDirectoryMode=0700
+TimeoutStartSec=240
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/www/wavemesh-site/images/wm-incy
+InaccessiblePaths=-/etc/x-ui -/etc/wavemesh-node
+MemoryMax=320M
+TasksMax=12

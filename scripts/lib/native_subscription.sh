@@ -25,7 +25,9 @@ wm_native_settings_endpoint() {
 }
 
 wm_native_apply_settings() {
-  local config="${1:-$WM_CONFIG_JSON}" response current payload endpoint readback
+  local config="${1:-$WM_CONFIG_JSON}" incy_source="${2:-}" response current payload endpoint readback
+  local -a incy_args=()
+  [[ -z "$incy_source" ]] || incy_args=(--incy-install-source "$incy_source")
   response="$(mktemp)"; current="$(mktemp)"; payload="$(mktemp)"; readback="$(mktemp)"
   endpoint="$(wm_native_settings_endpoint "$response")" || { rm -f "$response" "$current" "$payload" "$readback"; wm_warn "3X-UI settings API is unavailable"; return 1; }
   python3 - "$response" "$current" <<'PY' || { rm -f "$response" "$current" "$payload" "$readback"; return 1; }
@@ -34,7 +36,7 @@ data=json.load(open(sys.argv[1],encoding="utf-8")); obj=data.get("obj")
 if not isinstance(obj,dict): raise SystemExit("3X-UI settings response has no obj object")
 json.dump(obj,open(sys.argv[2],"w",encoding="utf-8"),indent=2,ensure_ascii=False)
 PY
-  python3 "$WM_NATIVE_SUBSCRIPTION_TOOL" settings --config "$config" --current "$current" --output "$payload" || { rm -f "$response" "$current" "$payload" "$readback"; return 1; }
+  python3 "$WM_NATIVE_SUBSCRIPTION_TOOL" settings --config "$config" --current "$current" --output "$payload" "${incy_args[@]}" || { rm -f "$response" "$current" "$payload" "$readback"; return 1; }
   if python3 - "$current" "$payload" <<'PY'
 import json,sys
 raise SystemExit(0 if json.load(open(sys.argv[1],encoding="utf-8")) == json.load(open(sys.argv[2],encoding="utf-8")) else 1)
@@ -47,10 +49,12 @@ PY
   systemctl restart x-ui || { rm -f "$response" "$current" "$payload" "$readback"; return 1; }
   wm_xui_wait_ready || { rm -f "$response" "$current" "$payload" "$readback"; return 1; }
   wm_native_settings_endpoint "$readback" >/dev/null || { rm -f "$response" "$current" "$payload" "$readback"; return 1; }
-  CONFIG="$config" python3 - "$readback" <<'PY' || { rm -f "$response" "$current" "$payload" "$readback"; return 1; }
+  CONFIG="$config" INCY_SOURCE="$incy_source" python3 - "$readback" <<'PY' || { rm -f "$response" "$current" "$payload" "$readback"; return 1; }
 import json,os,sys
 cfg=json.load(open(os.environ["CONFIG"],encoding="utf-8")); data=json.load(open(sys.argv[1],encoding="utf-8")).get("obj",{})
 expected={"subEnable":True,"subListen":"127.0.0.1","subPort":2096,"subPath":cfg["network"]["subscription"]["path"],"subDomain":cfg["server"]["domain"],"remarkTemplate":"{{INBOUND}}"}
+if os.environ["INCY_SOURCE"]:
+    expected.update(subIncyEnableRouting=True, subIncyRoutingRules=os.environ["INCY_SOURCE"])
 for key,value in expected.items():
     actual=data.get(key)
     if str(actual).lower()!=str(value).lower(): raise SystemExit(f"3X-UI setting read-back mismatch: {key}")

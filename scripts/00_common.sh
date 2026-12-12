@@ -36,6 +36,8 @@ NODE_ROLE="standalone"
 NODE_ID=""
 NODE_COUNTRY=""
 NODE_CITY=""
+INCY_ROUTING_SOURCE=""
+INCY_ROUTING_PUBLISHER="false"
 
 wm_banner() {
   cat <<'EOF'
@@ -88,9 +90,12 @@ wm_parse_args() {
       --node-id) NODE_ID="${2:-}"; shift 2 ;;
       --country) NODE_COUNTRY="${2:-}"; shift 2 ;;
       --city) NODE_CITY="${2:-}"; shift 2 ;;
+      --incy-routing-source) [[ $# -ge 2 && -n "$2" ]] || wm_fail "--incy-routing-source needs HTTPS URL"; INCY_ROUTING_SOURCE="$2"; shift 2 ;;
+      --incy-routing-publisher) INCY_ROUTING_PUBLISHER="true"; shift ;;
       -h|--help)
         cat <<EOF
 Usage: sudo bash install.sh [--role standalone|entry|exit] [--node-id ID] [--country CC] [--city TEXT] --domain example.com --email admin@example.com [--clients 1] [--pexels-key KEY] [--site-theme THEME]
+Optional fresh Entry only: --incy-routing-source HTTPS_URL [--incy-routing-publisher]
 EOF
         exit 0
         ;;
@@ -232,8 +237,8 @@ wm_write_config_json() {
   installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   hostname="$(hostname)"
   timezone="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
-  python3 - <<PY
-import json
+  INCY_ROUTING_SOURCE="$INCY_ROUTING_SOURCE" python3 - <<PY
+import json,os
 cfg = {
   "schema_version": 2,
   "builder": {"name": "WaveMesh Node Builder", "version": "0.2.0", "installed_at": "$installed_at"},
@@ -254,6 +259,8 @@ cfg = {
   "relay_peers": [],
   "diagnostics": {"last_check": None, "status": "pending"}
 }
+if os.environ["INCY_ROUTING_SOURCE"]:
+    cfg["network"]["subscription"]["incy_autorouting_source"] = os.environ["INCY_ROUTING_SOURCE"]
 with open("$WM_CONFIG_JSON", "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
     f.write("\n")

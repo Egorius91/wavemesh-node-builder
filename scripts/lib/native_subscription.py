@@ -63,7 +63,7 @@ def set_backend(config, value, path=None):
     return result
 
 
-def native_settings(current, config):
+def native_settings(current, config, incy_install_source=None):
     result = copy.deepcopy(current)
     # Current 3X-UI uses remarkTemplate. Its default appends EMAIL, which
     # exposes WaveMesh's technical route identity in client-visible names.
@@ -84,6 +84,11 @@ def native_settings(current, config):
             "remarkTemplate": "{{INBOUND}}",
         }
     )
+    # Only the fresh installer supplies this argument. Ordinary reconciliation,
+    # backend switches and existing panels never acquire routing implicitly.
+    if incy_install_source:
+        from incy_routing import install_settings
+        result.update(install_settings(current, config, incy_install_source))
     return result
 
 
@@ -390,6 +395,7 @@ def main():
     settings.add_argument("--config", required=True)
     settings.add_argument("--current", required=True)
     settings.add_argument("--output", required=True)
+    settings.add_argument("--incy-install-source")
 
     capabilities = commands.add_parser("capabilities")
     capabilities.add_argument("--openapi", required=True)
@@ -417,7 +423,7 @@ def main():
     if args.command == "set-backend":
         write_json(args.output, set_backend(read_json(args.config), args.backend, args.path))
     elif args.command == "settings":
-        write_json(args.output, native_settings(read_json(args.current), read_json(args.config)))
+        write_json(args.output, native_settings(read_json(args.current), read_json(args.config), args.incy_install_source))
     elif args.command == "capabilities":
         print(json.dumps(openapi_capabilities(read_json(args.openapi)), separators=(",", ":"), sort_keys=True))
     elif args.command == "inbounds":

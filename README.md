@@ -237,3 +237,9 @@ live second Exit and client-side external-IP verification for both profiles.
 ## Legal note
 
 Use only for lawful private infrastructure, remote access, security, testing, and administration. Do not use for unlawful access, abuse, spam, or prohibited content distribution.
+# Optional INCY routing
+
+Fresh, pinned native Entry installs can explicitly select a validated first-party
+Roscom DEFAULT Autorouting source. It is off by default; only the selected
+publisher installs an updater. Existing panels, EXIT and ordinary subscriptions
+are preserved. See [the scope, parameters, LKG and cabinet boundary](docs/INCY_AUTOROUTING.md).
