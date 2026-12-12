@@ -17,12 +17,15 @@ source "$SCRIPTS_DIR/09_report.sh"
 source "$SCRIPTS_DIR/10_diagnostics.sh"
 source "$SCRIPTS_DIR/11_subscription_paths.sh"
 source "$SCRIPTS_DIR/lib/native_subscription.sh"
+source "$SCRIPTS_DIR/lib/incy_routing.sh"
 
 main() {
   wm_banner
   wm_parse_args "$@"
   wm_ensure_root
   wm_collect_inputs
+  # Must run before creating state, changing packages or touching an old panel.
+  wm_incy_install_admission
   wm_prepare_state_dir
   wm_preflight_os
   wm_detect_public_ip
@@ -40,7 +43,8 @@ main() {
   wm_configure_nginx_https
   wm_configure_3xui_panel
   wm_xui_bootstrap_api_token || wm_fail "Could not establish verified 3X-UI bearer API access"
-  wm_native_apply_settings "$WM_CONFIG_JSON" || wm_fail "Could not configure 3X-UI native subscription backend through the API"
+  wm_incy_prepare_source || wm_fail "Could not prepare validated INCY source"
+  wm_native_apply_settings "$WM_CONFIG_JSON" "$INCY_ROUTING_SOURCE" || wm_fail "Could not configure 3X-UI native subscription backend through the API"
   wm_assert_xui_builtin_sub_loopback
   case "$NODE_ROLE" in
     standalone)

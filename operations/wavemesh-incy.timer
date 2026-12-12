@@ -1,0 +1,11 @@
+[Unit]
+Description=Check INCY upstream snapshots hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=180
+Persistent=true
+Unit=wavemesh-incy.service
+
+[Install]
+WantedBy=timers.target
