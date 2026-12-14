@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import argparse, ipaddress, json, re
 from pathlib import Path
 import sys
@@ -78,7 +79,14 @@ def render(config,additional_native_path=None,native_alias=None,additional_nativ
         if not subscription_path: raise ValueError("xui-native backend requires an opaque subscription path")
         if subscription_path in seen: raise ValueError(f"managed path collision: {subscription_path}")
         seen.add(subscription_path)
-        blocks.append(render_location(subscription_path,config.get("network",{}).get("subscription",{}).get("local_port",2096),[]))
+        location = render_location(subscription_path,config.get("network",{}).get("subscription",{}).get("local_port",2096),[])
+        if config["network"]["subscription"].get("edge_v1") is True:
+            if not re.fullmatch(r"/[A-Za-z0-9_-]{10}/[A-Za-z0-9_-]{18}/", subscription_path):
+                raise ValueError("Invalid managed subscription prefix")
+            domain = config["server"]["domain"].lower()
+            key = hashlib.sha256((domain + subscription_path.rstrip("/")).encode()).hexdigest()
+            location = location.replace("    proxy_pass ", f"    add_header X-WM-Route {key} always;\n    proxy_pass ", 1)
+        blocks.append(location)
     else:
         subscription_paths=client_subscription_paths(config)
         for client,sub_id,path in subscription_paths:

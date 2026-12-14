@@ -243,3 +243,5 @@ Fresh, pinned native Entry installs can explicitly select a validated first-part
 Roscom DEFAULT Autorouting source. It is off by default; only the selected
 publisher installs an updater. Existing panels, EXIT and ordinary subscriptions
 are preserved. See [the scope, parameters, LKG and cabinet boundary](docs/INCY_AUTOROUTING.md).
+
+[Managed subscription delivery and activation checks](docs/SUBSCRIPTION_EDGE.md)

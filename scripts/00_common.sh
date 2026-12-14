@@ -259,6 +259,8 @@ cfg = {
   "relay_peers": [],
   "diagnostics": {"last_check": None, "status": "pending"}
 }
+if cfg["node"]["role"] in ("entry", "standalone"):
+    cfg["network"]["subscription"]["edge_v1"] = True
 if os.environ["INCY_ROUTING_SOURCE"]:
     cfg["network"]["subscription"]["incy_autorouting_source"] = os.environ["INCY_ROUTING_SOURCE"]
 with open("$WM_CONFIG_JSON", "w", encoding="utf-8") as f:
