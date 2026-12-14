@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -297,6 +298,36 @@ class AgentConfig:
         write_env_file(self.env_path, values)
         self.agent_token = token
         self.token_expires_at = expires_at
+
+
+def subscription_edge_status(config: dict[str, Any]) -> tuple[str | None, bool]:
+    """Registration is carried by the existing authenticated heartbeat.
+
+    Until SaaS has seen a first degraded heartbeat and checked the actual
+    HTTPS route, this node is not available for assignments. Never follow
+    redirects and never send a real subscription identifier.
+    """
+    sub = (config.get("network") or {}).get("subscription") or {}
+    if "edge_v1" not in sub:
+        return None, True
+    if (sub["edge_v1"] is not True or sub.get("backend") != "xui-native"
+            or (config.get("node") or {}).get("role") not in ("entry", "standalone")):
+        return None, False
+    domain = str((config.get("server") or {}).get("domain", "")).lower()
+    path = str(sub.get("path", ""))
+    if not re.fullmatch(r"/[A-Za-z0-9_-]{10}/[A-Za-z0-9_-]{18}/", path) or not domain:
+        return None, False
+    key = hashlib.sha256((domain + path.rstrip("/")).encode()).hexdigest()
+    proof = hashlib.sha256(("ready/" + key).encode()).hexdigest().encode("ascii")
+    conn = http.client.HTTPSConnection("wmsub.duckdns.org", timeout=8)
+    try:
+        conn.request("GET", "/n/" + key + path + "check", headers={"User-Agent": "WaveMesh-Check"})
+        response = conn.getresponse()
+        return key, response.status == 200 and response.read(65) == proof
+    except (OSError, http.client.HTTPException):
+        return key, False
+    finally:
+        conn.close()
 
 
 class NodeAgent:
@@ -986,6 +1017,12 @@ class NodeAgent:
             # A saved receipt, template, heartbeat or matching PID cannot
             # manufacture the unavailable stock full-execution guarantee.
             capabilities["prepared_eu_paths_v1"] = False
+        route_key, edge_ready = subscription_edge_status(config)
+        if route_key:
+            capabilities["subscription_edge_v1"] = route_key
+            capabilities["subscription_edge_ready"] = edge_ready
+        if not edge_ready:
+            status = "degraded"
         assert_redacted(capabilities)
         return {
             "agent_version": AGENT_VERSION,
