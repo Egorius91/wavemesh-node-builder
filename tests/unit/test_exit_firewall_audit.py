@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
-from exit_firewall import assigned_interface, audit, networkd_socket, public_ssh
+from exit_firewall import assigned_interface, audit, endpoint, networkd_socket, public_ssh
 
 
 class PrivateFirewallTests(unittest.TestCase):
@@ -74,6 +74,50 @@ class DHCPClientTests(unittest.TestCase):
                 self.assertEqual(public_ssh(row, set()), set())
                 interface.assert_called_with(ip_address(addr), link)
                 owner.assert_called_with(657, 24, 11745)
+
+    @patch("exit_firewall.networkd_socket", return_value=True)
+    @patch("exit_firewall.assigned_interface", return_value=True)
+    def test_ss_zone_after_bracket_with_v6only_metadata(self, interface, owner):
+        row = ('udp UNCONN 0 0 [fe80::12]%ens7:546 [::]:* '
+               'users:(("systemd-network",pid=1234,fd=29)) uid:998 ino:54321 '
+               'sk:5 cgroup:/system.slice/systemd-networkd.service v6only:1 <->')
+        self.assertEqual(public_ssh(row, set()), set())
+        interface.assert_called_once_with(ip_address("fe80::12"), "ens7")
+        owner.assert_called_once_with(1234, 29, 54321)
+        owner.return_value = False
+        with self.assertRaisesRegex(ValueError, "unverified DHCP"):
+            public_ssh(row, set())
+
+    @patch("exit_firewall.networkd_socket", return_value=True)
+    @patch("exit_firewall.assigned_interface", return_value=True)
+    def test_rejects_double_zone_and_malformed_brackets_before_owner_lookup(self, interface, owner):
+        for host in ("[fe80::12%ens7]%ens7", "[fe80::12%ens7]%ens8",
+                     "[fe80::12]%ens7%ens8", "[[fe80::12]]%ens7",
+                     "[fe80::12%ens7", "fe80::12]%ens7", "[fe80::12]%",
+                     "[fe80::12%]","fe80::12%ens7", "[192.0.2.22]%ens7",
+                     "[::]%ens7"):
+            row = self.row.replace("192.0.2.22%eth0:68 0.0.0.0:*", f"{host}:546 [::]:*")
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                public_ssh(row, set())
+        interface.assert_not_called()
+        owner.assert_not_called()
+
+    def test_general_endpoint_formats_remain_strict(self):
+        for value, expected in {
+            "*:443": (None, None, 443),
+            "0.0.0.0:22": (ip_address("0.0.0.0"), None, 22),
+            "[::]:22": (ip_address("::"), None, 22),
+            "127.0.0.1:48901": (ip_address("127.0.0.1"), None, 48901),
+            "[::1]:48901": (ip_address("::1"), None, 48901),
+            "192.0.2.22%ens7:68": (ip_address("192.0.2.22"), "ens7", 68),
+            "[fe80::12%ens7]:546": (ip_address("fe80::12"), "ens7", 546),
+            "[fe80::12]%ens7:546": (ip_address("fe80::12"), "ens7", 546),
+        }.items():
+            with self.subTest(value=value):
+                self.assertEqual(endpoint(value), expected)
+        for value in ("[::1:22", "::1]:22", "*%ens7:443", "[::]:65536", "127.0.0.1:0"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                endpoint(value)
 
     @patch("exit_firewall.networkd_socket", return_value=True)
     @patch("exit_firewall.assigned_interface", return_value=True)

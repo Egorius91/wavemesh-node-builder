@@ -16,16 +16,34 @@ FAMILY_MARK = re.compile(r"\s+\(v6\)$")
 WEB_PORTS = {80, 443}
 
 
-def endpoint(value):
-    host, sep, port = value.rpartition(":")
-    if not sep or not port.isdecimal():
-        raise ValueError("unrecognized listen endpoint")
-    host = host.strip("[]").split("%", 1)[0]
-    if host == "*":
-        return False, {4, 6}, int(port)
-    address = ipaddress.ip_address(host)
-    return address.is_loopback, {address.version}, int(port)
+_INTERFACE = r"[A-Za-z0-9_.-]{1,15}"
+_BRACKETED = re.compile(rf"\[([0-9A-Fa-f:.]+)(?:%({_INTERFACE}))?\](?:%({_INTERFACE}))?")
+_SCOPED_V4 = re.compile(rf"([0-9.]+)%({_INTERFACE})")
 
+
+def endpoint(value):
+    """Parse ss local address once, without stripping unmatched brackets or zones."""
+    host, sep, raw_port = value.rpartition(":")
+    if not sep or not re.fullmatch(r"[0-9]{1,5}", raw_port) or not 1 <= int(raw_port) <= 65535:
+        raise ValueError("unrecognized listen endpoint")
+    port = int(raw_port)
+    if host == "*":
+        return None, None, port
+    if "[" in host or "]" in host:
+        match = _BRACKETED.fullmatch(host)
+        if not match:
+            raise ValueError("unrecognized bracketed listen endpoint")
+        literal, inside, outside = match.groups()
+        if inside is not None and outside is not None:
+            raise ValueError("ambiguous listen endpoint scope")
+        return ipaddress.IPv6Address(literal), inside or outside, port
+    if "%" in host:
+        match = _SCOPED_V4.fullmatch(host)
+        if not match:
+            raise ValueError("unrecognized scoped listen endpoint")
+        literal, scope = match.groups()
+        return ipaddress.IPv4Address(literal), scope, port
+    return ipaddress.ip_address(host), None, port
 
 
 def assigned_interface(address, interface):
@@ -59,31 +77,25 @@ def networkd_socket(pid, fd, inode, proc=Path("/proc"), networkd=Path("/usr/lib/
     )
 
 
-def networkd_dhcp(fields):
+def networkd_dhcp(fields, addr, interface, port):
     """Admit only interface-bound sockets of the installed networkd service."""
-    if fields[0:2] != ["udp", "UNCONN"]:
+    if fields[0:2] != ["udp", "UNCONN"] or addr is None or interface is None:
         return False
-    match = re.fullmatch(r"(?:\[([0-9A-Fa-f:]+)%([A-Za-z0-9_.-]{1,15})\]|"
-                         r"([0-9.]+)%([A-Za-z0-9_.-]{1,15})):(68|546)", fields[4])
-    if not match:
+    if addr.is_unspecified or addr.is_loopback or addr.is_multicast:
         return False
-    v6, interface6, v4, interface4, port = match.groups()
+    if addr.version == 4:
+        if port != 68 or fields[5] not in {"0.0.0.0:*", "*:*"} or addr == ipaddress.IPv4Address("255.255.255.255"):
+            return False
+    elif port != 546 or not addr.is_link_local or fields[5] not in {"[::]:*", "*:*"}:
+        return False
     try:
-        addr = ipaddress.ip_address(v6 or v4)
-        if addr.is_unspecified or addr.is_loopback or addr.is_multicast:
-            return False
-        if addr.version == 4:
-            if port != "68" or fields[5] not in {"0.0.0.0:*", "*:*"} or addr == ipaddress.IPv4Address("255.255.255.255"):
-                return False
-        elif port != "546" or not addr.is_link_local or fields[5] not in {"[::]:*", "*:*"}:
-            return False
         tail = " ".join(fields[6:])
         owners = re.findall(r'(?<!\S)users:\(\("systemd-network(?:d)?",pid=([1-9][0-9]*),fd=([0-9]+)\)\)(?=\s|$)', tail)
         inodes = re.findall(r"(?<!\S)ino:([1-9][0-9]*)(?=\s|$)", tail)
         if len(owners) != 1 or len(inodes) != 1 or tail.count("users:") != 1:
             return False
         pid, fd = map(int, owners[0])
-        return assigned_interface(addr, interface6 or interface4) and networkd_socket(pid, fd, int(inodes[0]))
+        return assigned_interface(addr, interface) and networkd_socket(pid, fd, int(inodes[0]))
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError, KeyError, TypeError):
         return False
 
@@ -96,13 +108,14 @@ def public_ssh(rows, ssh_ports):
         fields = line.split()
         if len(fields) < 6 or fields[0] not in ("tcp", "udp"):
             raise ValueError("unrecognized ss output")
-        if fields[0] == "udp" and networkd_dhcp(fields):
-            continue
-        local, families, port = endpoint(fields[4])
+        addr, interface, port = endpoint(fields[4])
         if fields[0] == "udp" and port in {68, 546}:
+            if networkd_dhcp(fields, addr, interface, port):
+                continue
             raise ValueError(f"unverified DHCP client socket on UDP {port}")
-        if local:
+        if addr is not None and addr.is_loopback:
             continue
+        families = {4, 6} if addr is None else {addr.version}
         owner = " ".join(fields[6:])
         if fields[0] == "tcp" and port in ssh_ports and re.search(r'\("(sshd|sshd-session|systemd)"', owner):
             found.update((family, port) for family in families)
