@@ -28,7 +28,7 @@ wm_firewall_port_valid() {
 wm_check_private_exit_firewall() {
   local phase="$1" rules="$2" listeners
   shift 2
-  listeners="$(ss -H -ltnup)" || wm_fail "Cannot inventory Exit listeners"
+  listeners="$(ss -H -ltnupe)" || wm_fail "Cannot inventory Exit listeners"
   printf '%s\n' "$listeners" |
     python3 "$WM_EXIT_FIREWALL_TOOL" listeners "$PANEL_PORT" "$@" ||
     wm_fail "Unexpected public Exit listener; no acceptance"

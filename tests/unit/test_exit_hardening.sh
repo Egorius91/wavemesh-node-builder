@@ -24,7 +24,7 @@ python3(){
 ss(){
   if [[ " $* " == *' -ltnp '* ]]; then
     printf '%s\n' 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=100,fd=3))' 'LISTEN 0 128 127.0.0.1:2223 0.0.0.0:* users:(("sshd",pid=100,fd=4))'
-  elif [[ " $* " == *' -ltnup '* ]]; then
+  elif [[ " $* " == *' -ltnupe '* ]]; then
     printf '%s\n' 'tcp LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=100,fd=3))' 'tcp LISTEN 0 128 127.0.0.1:2223 0.0.0.0:* users:(("sshd",pid=100,fd=4))'
     if [[ "${EXTRA_LISTENER:-0}" == 1 ]]; then
       printf '%s\n' 'tcp LISTEN 0 128 [::]:48901 [::]:* users:(("x-ui",pid=88,fd=5))'

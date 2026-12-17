@@ -38,6 +38,19 @@ or forwarding permits, no unexpected public listener, and an existing source-
 restricted rule for each external SSH socket. It stops before changing web rules
 if admission fails. A local-only sshd does not cause a public SSH rule. Legacy
 installations retain their existing SSH and other ACLs without reinterpretation.
+If administration is IPv4-only, leave IPv6 UFW enabled and bind the effective
+SSH listener to IPv4 only. On socket-activated systems this means configuring
+the effective ssh.socket, not assuming sshd_config alone controls the bind.
+Keep the current session and console fallback, and confirm a second SSH
+connection from the permitted IPv4 source before closing the original.
+Only if IPv6 administration is needed, use a separately verified fixed
+management IPv6 /128 and pre-provision a narrowly scoped ACL. The installer
+never creates either SSH rule.
+
+A scoped UDP 68 (IPv4) or 546 (IPv6 link-local) socket is exempt only if ss
+reports its socket inode and single owner, the named interface owns the address,
+and the kernel FD, trusted systemd-networkd executable and service cgroup all
+match. This does not add a UFW rule or permit wildcard DHCP sockets.
 The UFW and socket readback is not a reachability proof: external provider rules,
 custom firewall chains and other virtual hosts require separate acceptance.
 A failed command may leave earlier UFW rules installed; no worker should

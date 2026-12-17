@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Read-only admission of the UFW inventory and sockets on a new private Exit."""
 import ipaddress
+import json
 import os
 import re
+import socket
+import stat
+import subprocess
 import sys
+from pathlib import Path
 
 RULE = re.compile(r"^\[\s*\d+\]\s+(.+?)\s+(ALLOW|LIMIT|DENY|REJECT)\s+(IN|OUT|FWD)\s+(.+)$")
 PORT = re.compile(r"^([0-9]+)/tcp$")
@@ -22,6 +27,67 @@ def endpoint(value):
     return address.is_loopback, {address.version}, int(port)
 
 
+
+def assigned_interface(address, interface):
+    """Match the scoped ss address to the current kernel interface."""
+    ifindex = socket.if_nametoindex(interface)
+    rows = json.loads(subprocess.check_output(
+        ["/usr/sbin/ip", "-j", f"-{address.version}", "address", "show", "dev", interface],
+        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+    ))
+    return len(rows) == 1 and rows[0]["ifname"] == interface and rows[0]["ifindex"] == ifindex and any(
+        item.get("local") == str(address) and item.get("scope") != "host"
+        for item in rows[0]["addr_info"]
+    )
+
+
+def networkd_socket(pid, fd, inode, proc=Path("/proc"), networkd=Path("/usr/lib/systemd/systemd-networkd")):
+    """Check trusted executable, service membership and the exact socket FD."""
+    owner = proc / str(pid)
+    target = owner / "fd" / str(fd)
+    binary = networkd.stat()
+    if not stat.S_ISREG(binary.st_mode) or binary.st_uid != 0 or binary.st_mode & 0o022:
+        return False
+    expected = f"socket:[{inode}]"
+    if os.readlink(target) != expected or not (owner / "exe").samefile(networkd):
+        return False
+    groups = (owner / "cgroup").read_text(encoding="ascii").splitlines()
+    return (
+        "0::/system.slice/systemd-networkd.service" in groups
+        and (owner / "exe").samefile(networkd)
+        and os.readlink(target) == expected
+    )
+
+
+def networkd_dhcp(fields):
+    """Admit only interface-bound sockets of the installed networkd service."""
+    if fields[0:2] != ["udp", "UNCONN"]:
+        return False
+    match = re.fullmatch(r"(?:\[([0-9A-Fa-f:]+)%([A-Za-z0-9_.-]{1,15})\]|"
+                         r"([0-9.]+)%([A-Za-z0-9_.-]{1,15})):(68|546)", fields[4])
+    if not match:
+        return False
+    v6, interface6, v4, interface4, port = match.groups()
+    try:
+        addr = ipaddress.ip_address(v6 or v4)
+        if addr.is_unspecified or addr.is_loopback or addr.is_multicast:
+            return False
+        if addr.version == 4:
+            if port != "68" or fields[5] not in {"0.0.0.0:*", "*:*"} or addr == ipaddress.IPv4Address("255.255.255.255"):
+                return False
+        elif port != "546" or not addr.is_link_local or fields[5] not in {"[::]:*", "*:*"}:
+            return False
+        tail = " ".join(fields[6:])
+        owners = re.findall(r'(?<!\S)users:\(\("systemd-network(?:d)?",pid=([1-9][0-9]*),fd=([0-9]+)\)\)(?=\s|$)', tail)
+        inodes = re.findall(r"(?<!\S)ino:([1-9][0-9]*)(?=\s|$)", tail)
+        if len(owners) != 1 or len(inodes) != 1 or tail.count("users:") != 1:
+            return False
+        pid, fd = map(int, owners[0])
+        return assigned_interface(addr, interface6 or interface4) and networkd_socket(pid, fd, int(inodes[0]))
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError, KeyError, TypeError):
+        return False
+
+
 def public_ssh(rows, ssh_ports):
     found = set()
     for line in rows.splitlines():
@@ -30,7 +96,11 @@ def public_ssh(rows, ssh_ports):
         fields = line.split()
         if len(fields) < 6 or fields[0] not in ("tcp", "udp"):
             raise ValueError("unrecognized ss output")
+        if fields[0] == "udp" and networkd_dhcp(fields):
+            continue
         local, families, port = endpoint(fields[4])
+        if fields[0] == "udp" and port in {68, 546}:
+            raise ValueError(f"unverified DHCP client socket on UDP {port}")
         if local:
             continue
         owner = " ".join(fields[6:])
