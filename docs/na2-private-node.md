@@ -15,6 +15,20 @@ ingress is enabled by the installer only after nginx and the loopback panel
 are verified. Keep other provider ACLs and existing node routes unchanged.
 Do not start nginx with unrelated vhosts under the same admission.
 
+Each
+external SSH listener family needs an existing source-scoped rule. With only
+an IPv4 SSH ACL, the existing listener must already be IPv4-only. The installer
+leaves SSH listener and access settings alone. Provider
+admission for ACME is separate from the host rules. A host whose UFW reports
+`disabled (routed)` is admissible only when its configured forward policy is
+DROP, effective IPv4 and IPv6 INPUT/FORWARD policies are DROP, and kernel
+forwarding is off. HTTP must pass its own postcheck before the approved DNS
+destinations can receive HTTPS. If a publish command or its postcheck fails,
+the installer reads the exact rules and removes only approvals absent at
+admission and observed after that operation. If their state cannot be read,
+leave the SSH scope in place, close web ingress at the provider, and reconcile
+the exact UFW rules before another publish attempt.
+
 Acceptance on disposable Linux: validate rendered and effective nginx, HTTP
 and HTTPS with the right host, IPv4 and IPv6, ACME and approved static
 files, management and native subscription on loopback. Confirm panel exact
@@ -25,6 +39,27 @@ regenerate from the verified source instead of overwriting the receipt with
 the hash of an unknown configuration.
 Inspect both UFW families, socket ownership, and an independent permitted SSH
 session. Never widen the existing SSH ACL when a family is not ready.
+
+### Earlier private R3 Entry without a vhost receipt
+
+Treat the missing receipt as a required operator review. Keep the existing
+unit, enabled vhost, routes and client ledger in service. Keep the ingress
+marker and leave `install.sh` unused. Before any authorized change, preserve
+the current private vhost, enabled link, managed include and firewall rules
+with root-only ownership and identify the installed source. Render a candidate
+from the pinned R3 source and current desired configuration in an isolated
+directory. Review any later approved listener or route changes against their
+receipts. Compare that approved rendering with the enabled link, disk and a
+read-only effective nginx dump. Validate the managed include from desired
+state, verify both families where published, and check that panel access is
+denied and management and native subscriptions remain on loopback.
+
+If the approved rendering matches the effective configuration exactly, a
+separately authorized operation may create the missing root-only receipt from
+that rendering's hash. Verify the guarded repair preconditions before reload.
+If the configurations differ, keep repair paused and review the specific
+configuration change and rollback before applying it in a maintenance window.
+Never create an acceptance receipt merely by hashing the existing vhost.
 
 The fresh node's panel uses the stock XUI_LOG_FOLDER contract, a private
 directory/sink and closed rotation. Before any route transaction or seeded

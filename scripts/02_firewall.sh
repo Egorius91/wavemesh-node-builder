@@ -44,6 +44,30 @@ wm_check_private_exit_firewall() {
     wm_fail "Private node UFW policy does not match allowed ingress"
 }
 
+wm_entry_forwarding_disabled() {
+  local path
+  for path in /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/*/forwarding /proc/sys/net/ipv6/conf/*/forwarding; do
+    [[ -r "$path" && "$(< "$path")" == 0 ]] || return 1
+  done
+}
+
+wm_verify_private_entry_defaults() {
+  local defaults="$1" config="${WM_UFW_DEFAULTS_FILE:-/etc/default/ufw}" policy tool chain output
+  policy="$(grep -E '^[[:space:]]*DEFAULT_FORWARD_POLICY[[:space:]]*=' "$config")" || return 1
+  [[ "$policy" =~ ^[[:space:]]*DEFAULT_FORWARD_POLICY[[:space:]]*=[[:space:]]*(DROP|\"DROP\")[[:space:]]*$ ]] || return 1
+  if grep -Eq '^Default: deny \(incoming\), [^,]+ \(outgoing\), disabled \(routed\)$' <<< "$defaults"; then
+    wm_entry_forwarding_disabled || return 1
+  else
+    grep -Eq '^Default: deny \(incoming\), [^,]+ \(outgoing\), deny \(routed\)$' <<< "$defaults" || return 1
+  fi
+  for tool in iptables ip6tables; do
+    for chain in INPUT FORWARD; do
+      output="$(LC_ALL=C "$tool" -S "$chain")" || return 1
+      grep -Fxq -- "-P $chain DROP" <<< "$output" || return 1
+    done
+  done
+}
+
 wm_verify_firewall() {
   local phase="$1" rules defaults
   shift
@@ -54,7 +78,7 @@ wm_verify_firewall() {
   grep -qx 'Status: active' <<< "$rules" || wm_fail "UFW rules unavailable"
   if [[ "${WM_EXIT_PRIVATE:-0}" == 1 || "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then
     if [[ "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then
-      grep -Eq '^Default: deny \(incoming\), [^,]+ \(outgoing\), deny \(routed\)$' <<< "$defaults" ||
+      wm_verify_private_entry_defaults "$defaults" ||
         wm_fail "Private Entry requires default-deny input and routed traffic"
     fi
     grep -Eq '^Default: deny \(incoming\),' <<< "$defaults" ||
@@ -111,8 +135,49 @@ wm_private_entry_prepackage_firewall() {
   wm_verify_firewall before "${ssh[@]}"
 }
 
+wm_private_entry_owned_allow_count() {
+  local rules
+  rules="$(LC_ALL=C ufw status numbered)" || return 1
+  printf '%s\n' "$rules" | python3 "$WM_EXIT_FIREWALL_TOOL" entry-owned-allow "$@"
+}
+
+wm_rollback_private_entry_publish() {
+  local port="$1" target count rules failed=0
+  shift
+  for target in "$@"; do
+    local -a scope=("$port") command=("$port/tcp")
+    if [[ -n "$target" ]]; then
+      scope+=("$target")
+      command=(in proto tcp to "$target" port "$port")
+    fi
+    if ! count="$(wm_private_entry_owned_allow_count "${scope[@]}")"; then
+      failed=1
+      continue
+    fi
+    if [[ "$count" != 0 ]]; then
+      # Pre-admission proved this exact approval absent; read-back now identifies it.
+      if ! LC_ALL=C ufw --force delete allow "${command[@]}" >/dev/null; then
+        wm_warn "UFW deletion needs read-back after rollback"
+      fi
+      if ! count="$(wm_private_entry_owned_allow_count "${scope[@]}")" || [[ "$count" != 0 ]]; then
+        failed=1
+      fi
+    fi
+  done
+  if ! rules="$(LC_ALL=C ufw status numbered)" ||
+     ! printf '%s\n' "$rules" | python3 "$WM_EXIT_FIREWALL_TOOL" entry-web-closed "$port"; then
+    failed=1
+  fi
+  if (( failed )); then
+    wm_fail "Private Entry publication outcome is unresolved; close its provider ingress and reconcile UFW before retry"
+  fi
+  wm_fail "Private Entry publication failed; newly added web approvals are absent after rollback"
+}
+
 wm_publish_private_entry_port() {
   local port="$1"
+  local address previous
+  local -a attempted=()
   case "$port" in 80|443) ;; *) wm_fail "Invalid private Entry publish port";; esac
   nginx -t || wm_fail "Refusing to publish invalid private Entry nginx configuration"
   systemctl is-active --quiet nginx || wm_fail "Refusing to publish inactive private Entry nginx"
@@ -127,28 +192,24 @@ wm_publish_private_entry_port() {
   fi
   if [[ "$port" == 80 ]]; then
     wm_verify_firewall pre80 "${WM_FIREWALL_SSH_PORTS[@]}"
-    LC_ALL=C ufw allow 80/tcp >/dev/null || wm_fail "UFW could not allow TCP 80"
+    attempted+=("")
+    LC_ALL=C ufw allow 80/tcp >/dev/null || wm_rollback_private_entry_publish 80 "${attempted[@]}"
   else
-    local address previous="${WM_PRIVATE_ENTRY_DNS_IPS:-}"
-    local -a installed=()
+    previous="${WM_PRIVATE_ENTRY_DNS_IPS:-}"
     wm_validate_dns
     [[ -n "$previous" && "$previous" == "$WM_PRIVATE_ENTRY_DNS_IPS" ]] ||
       wm_fail "Private Entry DNS changed during install; HTTPS remains closed"
     wm_verify_firewall pre443 "${WM_FIREWALL_SSH_PORTS[@]}"
     while IFS= read -r address; do
       [[ -n "$address" ]] || continue
-      if ! LC_ALL=C ufw allow in proto tcp to "$address" port 443 >/dev/null; then
-        local keeper
-        for keeper in "${installed[@]}"; do
-          LC_ALL=C ufw --force delete allow in proto tcp to "$keeper" port 443 >/dev/null ||
-            wm_warn "Automatic HTTPS rollback failed; close provider ingress and reconcile UFW"
-        done
-        wm_fail "UFW could not allow a verified HTTPS destination"
-      fi
-      installed+=("$address")
+      attempted+=("$address")
+      LC_ALL=C ufw allow in proto tcp to "$address" port 443 >/dev/null ||
+        wm_rollback_private_entry_publish 443 "${attempted[@]}"
     done <<< "$WM_PRIVATE_ENTRY_DNS_IPS"
   fi
-  wm_verify_firewall "web$port" "${WM_FIREWALL_SSH_PORTS[@]}"
+  if ! (wm_verify_firewall "web$port" "${WM_FIREWALL_SSH_PORTS[@]}"); then
+    wm_rollback_private_entry_publish "$port" "${attempted[@]}"
+  fi
 }
 
 wm_check_provider_ports_hint() {
