@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 XUI_COOKIE_JAR="${XUI_COOKIE_JAR:-${WM_STATE_DIR:-/root/.wavemesh}/xui-cookies.txt}"
-XUI_CSRF_TOKEN="${XUI_CSRF_TOKEN:-}"
+XUI_CSRF_TOKEN=""
 XUI_API_TIMEOUT="${XUI_API_TIMEOUT:-15}"
 
 wm_xui_base_url() {
@@ -21,53 +21,82 @@ wm_xui_response_message() {
 }
 
 wm_xui_get_csrf() {
-  local response
-  response="$(curl -fsS -c "$XUI_COOKIE_JAR" -b "$XUI_COOKIE_JAR" --connect-timeout 5 --max-time "$XUI_API_TIMEOUT" "$(wm_xui_api_url /csrf-token)" 2>/dev/null || true)"
-  XUI_CSRF_TOKEN="$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("obj", ""))' 2>/dev/null || true)"
-  [[ -n "$XUI_CSRF_TOKEN" ]]
+  local response status token
+  XUI_CSRF_TOKEN=""
+  response="$(curl -q -fsS -c "$XUI_COOKIE_JAR" -b "$XUI_COOKIE_JAR" --connect-timeout 5 --max-time "$XUI_API_TIMEOUT" --write-out $'\n%{http_code}' "$(wm_xui_api_url /csrf-token)" 2>/dev/null)" || return 1
+  status="${response##*$'\n'}"
+  [[ "$status" =~ ^2[0-9][0-9]$ ]] || return 1
+  token="$(printf '%s' "${response%$'\n'*}" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+token = data.get("obj")
+if data.get("success") is not True or not isinstance(token, str) or not token or not all(33 <= ord(c) <= 126 for c in token):
+    sys.exit(1)
+print(token)
+' 2>/dev/null)" || return 1
+  XUI_CSRF_TOKEN="$token"
 }
 
 wm_xui_login() {
   local payload response
-  rm -f "$XUI_COOKIE_JAR"
+  XUI_CSRF_TOKEN=""
+  rm -f -- "$XUI_COOKIE_JAR" || return 1
   (umask 077; : > "$XUI_COOKIE_JAR") || return 1
-  wm_xui_get_csrf || return 1
+  if ! wm_xui_get_csrf; then
+    rm -f -- "$XUI_COOKIE_JAR"
+    return 1
+  fi
   payload="$(PANEL_USERNAME="$PANEL_USERNAME" PANEL_PASSWORD="$PANEL_PASSWORD" python3 - <<'PY'
 import json, os
 print(json.dumps({"username": os.environ["PANEL_USERNAME"], "password": os.environ["PANEL_PASSWORD"]}))
 PY
-)"
-  response="$(curl -fsS -c "$XUI_COOKIE_JAR" -b "$XUI_COOKIE_JAR" --connect-timeout 5 --max-time "$XUI_API_TIMEOUT" -H 'Content-Type: application/json' -H "X-CSRF-Token: ${XUI_CSRF_TOKEN}" -X POST "$(wm_xui_api_url /login)" --data-binary "$payload" 2>/dev/null || true)"
-  [[ -s "$XUI_COOKIE_JAR" ]] && printf '%s' "$response" | wm_xui_response_success
+)" || { XUI_CSRF_TOKEN=""; rm -f -- "$XUI_COOKIE_JAR"; return 1; }
+  response="$(printf 'X-CSRF-Token: %s\n' "$XUI_CSRF_TOKEN" |
+    curl -q -fsS -c "$XUI_COOKIE_JAR" -b "$XUI_COOKIE_JAR" --connect-timeout 5 --max-time "$XUI_API_TIMEOUT" \
+      -H 'Content-Type: application/json' -H @- -X POST "$(wm_xui_api_url /login)" \
+      --data-binary @/dev/fd/3 --write-out $'\n%{http_code}' 3< <(printf '%s' "$payload") 2>/dev/null)" || response=""
+  XUI_CSRF_TOKEN=""
+  # Login can rotate the session cookie and its CSRF token together. Never
+  # retain the anonymous token or use a cookie session whose refresh failed.
+  local status="${response##*$'\n'}"
+  if [[ ! -s "$XUI_COOKIE_JAR" || ! "$status" =~ ^2[0-9][0-9]$ ]] ||
+      ! printf '%s' "${response%$'\n'*}" | wm_xui_response_success ||
+      ! wm_xui_get_csrf; then
+    rm -f -- "$XUI_COOKIE_JAR"
+    return 1
+  fi
 }
 
 wm_xui_request() {
-  local method="$1" path="$2" content_type="${3:-json}" payload="${4:-}" url body_file status auth_mode diagnostic_status
+  local method="$1" path="$2" content_type="${3:-json}" payload="${4:-}" url body_file status auth_mode diagnostic_status auth_header=""
   url="$(wm_xui_api_url "$path")"
-  body_file="$(mktemp)"
+  body_file="$(mktemp)" || return 1
   auth_mode="cookie"
   local args=(--silent --show-error --connect-timeout 5 --max-time "$XUI_API_TIMEOUT" --output "$body_file" --write-out '%{http_code}' --request "$method")
 
   if [[ -n "${PANEL_TOKEN:-}" ]]; then
-    args+=(-H "Authorization: Bearer ${PANEL_TOKEN}")
+    auth_header="Authorization: Bearer ${PANEL_TOKEN}"
     auth_mode="bearer"
   else
     [[ -s "$XUI_COOKIE_JAR" ]] || wm_xui_login || { rm -f "$body_file"; return 1; }
     args+=(-b "$XUI_COOKIE_JAR" -c "$XUI_COOKIE_JAR")
     if [[ "$method" != "GET" && "$method" != "HEAD" ]]; then
       [[ -n "$XUI_CSRF_TOKEN" ]] || wm_xui_get_csrf || { rm -f "$body_file"; return 1; }
-      args+=(-H "X-CSRF-Token: ${XUI_CSRF_TOKEN}")
+      auth_header="X-CSRF-Token: ${XUI_CSRF_TOKEN}"
     fi
   fi
 
   case "$content_type" in
-    json) args+=(-H 'Content-Type: application/json'); [[ -n "$payload" ]] && args+=(--data-binary "$payload") ;;
-    form) args+=(-H 'Content-Type: application/x-www-form-urlencoded'); [[ -n "$payload" ]] && args+=(--data-binary "$payload") ;;
+    json) args+=(-H 'Content-Type: application/json'); [[ -n "$payload" ]] && args+=(--data-binary @/dev/fd/3) ;;
+    form) args+=(-H 'Content-Type: application/x-www-form-urlencoded'); [[ -n "$payload" ]] && args+=(--data-binary @/dev/fd/3) ;;
     none) ;;
     *) rm -f "$body_file"; wm_warn "Unsupported 3X-UI request content type"; return 1 ;;
   esac
 
-  status="$(curl "${args[@]}" "$url" 2>/dev/null || true)"
+  # Disable curlrc (including retries/debugging); never repeat a mutation.
+  # Keep the auth header and body out of curl's process arguments.
+  [[ -z "$auth_header" ]] || args+=(-H @-)
+  status="$(curl -q "${args[@]}" "$url" <<< "$auth_header" 3< <(printf '%s' "$payload") 2>/dev/null)" || status=""
   if [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
     diagnostic_status="transport-error"
     [[ "$status" =~ ^[0-9]{3}$ ]] && diagnostic_status="$status"
@@ -150,6 +179,8 @@ try:
 finally:
     if os.path.exists(temp): os.unlink(temp)
 PY
+  local rc=$?
+  (( rc == 0 )) || return "$rc"
   chmod 600 "$WM_CONFIG_JSON"
 }
 
@@ -187,7 +218,7 @@ sys.exit(any(row["name"] == sys.argv[1] for row in rows))
   token="$(printf '%s' "$response" | python3 -c 'import json,sys; obj=json.load(sys.stdin).get("obj") or {}; print(obj.get("token") or obj.get("value") or "")' 2>/dev/null || true)"
   [[ -n "$token" ]] || { wm_warn "3X-UI did not return the one-time API token value"; return 1; }
 
-  wm_xui_store_api_state "$token" "$token_name" "$capabilities"
+  wm_xui_store_api_state "$token" "$token_name" "$capabilities" || return 1
   PANEL_TOKEN="$token"
   wm_xui_request_success GET /panel/api/inbounds/list none >/dev/null || { wm_warn "New 3X-UI bearer token failed verification"; return 1; }
   wm_export_config_env_from_json
