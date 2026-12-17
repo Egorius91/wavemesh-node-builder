@@ -333,6 +333,39 @@ class PrivateLog(unittest.TestCase):
             finally:
                 os.umask(saved)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses POSIX proc layout")
+    def test_runtime_xray_spawned_by_non_main_thread(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            home, proc, sink = folder / "x-ui", folder / "proc", folder / "sink"
+            (home / "bin").mkdir(parents=True)
+            sink.touch()
+            (home / "x-ui").touch()
+            (home / "bin/xray-linux-amd64").touch()
+            template, _ = log.candidate(reply(TEMPLATE))
+            (home / "bin/config.json").write_text(json.dumps(template))
+            panel = proc / "100"
+            main, worker = panel / "task/100", panel / "task/101"
+            main.mkdir(parents=True)
+            worker.mkdir()
+            (main / "children").write_text("")
+            (worker / "children").write_text("200 ")
+            (panel / "exe").symlink_to(home / "x-ui")
+            (panel / "environ").write_bytes(b"XUI_LOG_FOLDER=/var/log/wavemesh-node\0")
+            core = proc / "200"
+            (core / "fd").mkdir(parents=True)
+            (core / "fd/4").symlink_to(sink)
+            (core / "exe").symlink_to(home / "bin/xray-linux-amd64")
+            (core / "cwd").symlink_to(home)
+            status = "PPid:\t100\nUid:\t0 0 0 0\nGid:\t0 0 0 0\n"
+            (core / "status").write_text(status)
+            (core / "cmdline").write_bytes(b"xray\0-c\0bin/config.json\0")
+            with patch.object(log, "SINK", sink), patch.object(log, "custody", side_effect=lambda path, _: path.stat()):
+                self.assertEqual(log.config_identity(100, home, proc), template["log"])
+                (core / "status").write_text(status.replace("100", "999"))
+                with self.assertRaises(ValueError):
+                    log.config_identity(100, home, proc)
+
     def test_normalize_preserves_outbounds_and_probe_url(self):
         original = copy.deepcopy(TEMPLATE)
         candidate, url = log.candidate(reply(original))

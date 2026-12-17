@@ -542,6 +542,13 @@ wm_bootstrap_xui_private_log() (
   wm_xui_request_success POST /panel/api/xray/ json '{}' > "$response" || return 1
   wm_private_log_tool compare "$before" "$response" || return 1
   pid="$(systemctl show "$XUI_SERVICE" -p MainPID --value)" || return 1
+  # Panel readiness may precede the core opening its sink. Use the same
+  # read-back snapshot and PID; do not dispatch the write a second time.
+  local attempt
+  for ((attempt=1; attempt<12; attempt++)); do
+    wm_private_log_tool verify "$response" "$db" "$XUI_HOME" "$pid" 2>/dev/null && return 0
+    sleep 1
+  done
   wm_private_log_tool verify "$response" "$db" "$XUI_HOME" "$pid"
 )
 

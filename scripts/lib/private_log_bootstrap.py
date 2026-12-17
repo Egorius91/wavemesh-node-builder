@@ -121,8 +121,16 @@ def config_identity(pid, home, proc=Path("/proc")):
             process / "environ").read_bytes().split(b"\0"):
         raise ValueError("unexpected panel process")
     matches = []
-    for line in (process / "task" / str(pid) / "children").read_text().split():
-        child = proc / str(int(line))
+    children = set()
+    # A Go worker thread may spawn Xray: Linux lists that child under the
+    # spawning task, while the child's PPid is the process's thread-group ID.
+    for task in (process / "task").glob("[0-9]*/children"):
+        try:
+            children.update(int(item) for item in task.read_text().split())
+        except FileNotFoundError:
+            continue
+    for child_pid in sorted(children):
+        child = proc / str(child_pid)
         try:
             exe = (child / "exe").resolve(strict=True)
             if exe.parent != home / "bin" or not exe.name.startswith("xray"):
