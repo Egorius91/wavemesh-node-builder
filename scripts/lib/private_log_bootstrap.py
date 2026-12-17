@@ -38,7 +38,19 @@ def custody(path, mode, directory=False):
 
 
 def owned_directory(path, mode):
-    path.mkdir(mode=mode, exist_ok=True)
+    try:
+        # Restrictive process umasks are expected. Open a freshly created
+        # directory without following symlinks before applying its exact mode.
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     custody(path, mode, directory=True)
 
 

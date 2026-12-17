@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+from unittest.mock import patch
 import sys
 import tempfile
 import unittest
@@ -304,6 +305,25 @@ wm_nginx_private_entry_https_site
 
 
 class PrivateLog(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses POSIX directory modes")
+    def test_exact_dropin_mode_with_root_umask_and_no_adoption(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work) / "dropin"
+            def check(path, mode, directory):
+                self.assertTrue(directory)
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+            saved = os.umask(0o077)
+            try:
+                with patch.object(log, "custody", side_effect=check):
+                    log.owned_directory(folder, 0o755)
+                    log.owned_directory(folder, 0o755)
+                    folder.chmod(0o750)
+                    with self.assertRaises(AssertionError):
+                        log.owned_directory(folder, 0o755)
+                    self.assertEqual(folder.stat().st_mode & 0o777, 0o750)
+            finally:
+                os.umask(saved)
+
     def test_normalize_preserves_outbounds_and_probe_url(self):
         original = copy.deepcopy(TEMPLATE)
         candidate, url = log.candidate(reply(original))
