@@ -103,8 +103,17 @@ class PrivateEntry(unittest.TestCase):
         targets = "198.51.100.10\n2001:db8::1"
         allowed = ("\n[7] 198.51.100.10 443/tcp ALLOW IN Anywhere"
                    "\n[8] 2001:db8::1 443/tcp (v6) ALLOW IN Anywhere (v6)")
+        no_http = "\n".join(acl.splitlines()[:-2])
+        firewall.audit_private_entry(no_http, "fenced", 48920, listeners, published=targets)
         firewall.audit_private_entry(acl, "pre443", 48920, listeners, published=targets)
         firewall.audit_private_entry(acl + allowed, "web443", 48920, listeners, published=targets)
+        for phase in ("before", "fenced", "pre80"):
+            with self.assertRaises(ValueError):
+                firewall.audit_private_entry(acl, phase, 48920, listeners, published=targets)
+        deny = "\n[7] 443/tcp DENY IN Anywhere"
+        for phase, rules in (("pre443", acl + deny), ("web443", acl + deny + allowed)):
+            with self.assertRaises(ValueError):
+                firewall.audit_private_entry(rules, phase, 48920, listeners, published=targets)
         for phase, rule, sockets in (
             ("fenced", allowed, listeners),
             ("web80", allowed, listeners),

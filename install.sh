@@ -42,6 +42,9 @@ main() {
   wm_generate_random_values
   wm_write_config_env
 
+  if [[ "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then
+    wm_private_entry_prepackage_firewall
+  fi
   wm_install_packages
   wm_setup_firewall
   wm_enable_bbr

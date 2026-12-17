@@ -6,8 +6,11 @@ Private Entry retains its marker on retry; do not remove it to resolve a
 failure. Standalone and existing nodes are not migrated by this change.
 
 Before install, keep the provider ACL and current SSH console available.
-A published A must match the new node; publish AAAA only for a verified local
-global address. Open HTTP to validate the constrained ACME webroot; TLS
+A private Entry needs active dual-stack UFW with input/routed default deny and
+the existing scoped SSH rule before packages can start nginx. Begin with no
+early web allows or shadowing web denies; existing ACLs are not removed.
+A published A must match an assigned public IPv4; publish AAAA only for a
+verified local global address. Open HTTP for the constrained ACME webroot; TLS
 ingress is enabled by the installer only after nginx and the loopback panel
 are verified. Keep other provider ACLs and existing node routes unchanged.
 Do not start nginx with unrelated vhosts under the same admission.

@@ -100,6 +100,17 @@ wm_setup_firewall() {
   wm_info "UFW inventory checked; SSH ACL unchanged"
 }
 
+wm_private_entry_prepackage_firewall() {
+  local raw
+  local -a ssh=()
+  command -v ufw >/dev/null || wm_fail "Private Entry requires preconfigured UFW before installing nginx"
+  raw="$(wm_detect_ssh_ports)" || wm_fail "Could not read SSH listeners before package installation"
+  [[ -z "$raw" ]] || mapfile -t ssh <<< "$raw"
+  grep -Eq '^[[:space:]]*IPV6[[:space:]]*=[[:space:]]*yes[[:space:]]*$' "${WM_UFW_DEFAULTS_FILE:-/etc/default/ufw}" ||
+    wm_fail "Private Entry requires UFW IPv6 before package installation"
+  wm_verify_firewall before "${ssh[@]}"
+}
+
 wm_publish_private_entry_port() {
   local port="$1"
   case "$port" in 80|443) ;; *) wm_fail "Invalid private Entry publish port";; esac
@@ -114,7 +125,6 @@ wm_publish_private_entry_port() {
     wm_xui_port_is_loopback "$PANEL_PORT" || wm_fail "Refusing to publish Entry with a non-loopback panel"
     wm_xui_local_ready || wm_fail "Refusing to publish Entry with incomplete local management"
   fi
-  wm_verify_firewall fenced "${WM_FIREWALL_SSH_PORTS[@]}"
   if [[ "$port" == 80 ]]; then
     wm_verify_firewall pre80 "${WM_FIREWALL_SSH_PORTS[@]}"
     LC_ALL=C ufw allow 80/tcp >/dev/null || wm_fail "UFW could not allow TCP 80"

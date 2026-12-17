@@ -202,6 +202,8 @@ def audit_private_entry(rows, phase, panel, sockets="", ssh_ports=(), session=""
     if not any(addr.version == 4 for addr in allowed_addresses):
         raise ValueError("private Entry does not have a verified IPv4 address")
     opened = set()
+    https_first = {}
+    http_first = {}
     normalized = []
     for line in rows.splitlines():
         if not line.lstrip().startswith("["):
@@ -214,6 +216,17 @@ def audit_private_entry(rows, phase, panel, sockets="", ssh_ports=(), session=""
         target = FAMILY_MARK.sub("", dest)
         qualified = re.fullmatch(r"([^ ]+) (443/tcp)", target)
         https = target == "443/tcp" or qualified is not None
+        family = 6 if FAMILY_MARK.search(dest) or FAMILY_MARK.search(source) else 4
+        if direction == "IN" and target == "80/tcp":
+            if action in {"ALLOW", "LIMIT"} and phase in {"before", "fenced", "pre80"}:
+                raise ValueError("private Entry HTTP opened before the safe temporary vhost")
+            if FAMILY_MARK.sub("", source) == "Anywhere":
+                http_first.setdefault(family, action)
+        if https and direction == "IN":
+            network = ipaddress.ip_network(qualified[1], strict=False) if qualified else None
+            for addr in allowed_addresses:
+                if addr.version == family and (network is None or addr in network):
+                    https_first.setdefault(addr, (action, network, FAMILY_MARK.sub("", source)))
         if https and action in {"ALLOW", "LIMIT"} and direction == "IN":
             if phase != "web443":
                 raise ValueError("private Entry HTTPS opened before web443")
@@ -228,8 +241,21 @@ def audit_private_entry(rows, phase, panel, sockets="", ssh_ports=(), session=""
             opened.add(addr)
             line = line.replace(qualified[1] + " ", "", 1)
         normalized.append(line)
-    if phase == "web443" and opened != allowed_addresses:
-        raise ValueError("not all approved private Entry HTTPS targets are open")
+    if phase in {"before", "fenced", "pre80", "web80", "pre443"} and any(
+            action in {"DENY", "REJECT"} for action, _, _ in https_first.values()):
+        raise ValueError("existing HTTPS deny would shadow exact destination opening")
+    if phase == "web443":
+        if opened != allowed_addresses:
+            raise ValueError("not all approved private Entry HTTPS targets are open")
+        for addr in allowed_addresses:
+            required = ("ALLOW", ipaddress.ip_network(addr), "Anywhere")
+            if https_first.get(addr) != required:
+                raise ValueError("an earlier HTTPS rule shadows the approved destination")
+    if phase in {"before", "fenced", "pre80"} and any(
+            action in {"DENY", "REJECT"} for action in http_first.values()):
+        raise ValueError("existing HTTP deny would shadow the ACME opening")
+    if phase in {"web80", "pre443", "web443"} and http_first != {4: "ALLOW", 6: "ALLOW"}:
+        raise ValueError("HTTP is not effectively open in both families after admission")
     mode = "before" if phase == "before" else "fenced" if phase in {"fenced", "pre80"} else "web80"
     canonical = "\n".join(normalized)
     audit(canonical, mode, panel, sockets, ssh_ports, session)

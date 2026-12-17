@@ -41,8 +41,11 @@ def addresses(rr):
     return {ipaddress.ip_address(row) for row in
             run("dig", "+short", "+time=3", "+tries=1", rr, domain + ".").splitlines()}
 primary = ipaddress.IPv4Address(os.environ["WM_DNS_IPV4"])
-if addresses("A") != {primary} or not primary.is_global:
-    raise SystemExit("Private Entry DNS: expected one public A record for this VPS")
+local_ipv4 = {ipaddress.IPv4Address(info["local"])
+              for iface in json.loads(run("ip", "-j", "-4", "addr", "show", "scope", "global"))
+              for info in iface["addr_info"] if info.get("scope") == "global"}
+if addresses("A") != {primary} or not primary.is_global or primary not in local_ipv4:
+    raise SystemExit("Private Entry DNS: expected one public A record assigned to this VPS")
 published = addresses("AAAA")
 if published:
     local = {ipaddress.IPv6Address(info["local"])
