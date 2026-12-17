@@ -5,7 +5,7 @@ wm_write_reports() (
   wm_info "Writing reports"
   wm_load_config
   local panel_public_url="https://${DOMAIN}${PANEL_PATH}"
-  if [[ "${WM_EXIT_PRIVATE:-0}" == 1 ]]; then panel_public_url=""; fi
+  if [[ "${WM_EXIT_PRIVATE:-0}" == 1 || "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then panel_public_url=""; fi
   local subscription_url="https://${DOMAIN}${SUB_PATH}"
   local panel_internal_url="http://127.0.0.1:${PANEL_PORT}${PANEL_PATH}"
   local report_summary node_role node_id exit_count route_count node_status
@@ -86,6 +86,10 @@ EOF
 )
 
 wm_print_telegram_bot_connection_info() {
+  if [[ "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then
+    wm_info "Entry panel is local only; use local administration or the WaveMesh node-agent management channel"
+    return 0
+  fi
   if [[ "${WM_EXIT_PRIVATE:-0}" == 1 ]]; then
     wm_info "Exit panel is local only; use the existing WaveMesh node-agent management channel"
     return 0

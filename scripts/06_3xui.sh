@@ -413,8 +413,144 @@ wm_install_3xui() {
     wm_install_xui_files_from_release "$extract_dir" "$tag"
   fi
 
+  if [[ "${WM_PRIVATE_LOG_FRESH:-0}" == 1 ]]; then
+    wm_prepare_xui_private_log || wm_fail "Private Xray log prerequisites failed before panel start"
+  fi
   wm_seed_xui_initial_config
 }
+
+wm_private_log_tool() {
+  local lib
+  lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib" || return 1
+  python3 -B "$lib/private_log_bootstrap.py" "$@"
+}
+
+wm_private_log_install_admission() {
+  local need="$WM_STATE_DIR/private-log-required" done="$WM_STATE_DIR/private-log-verified"
+  local dispatch="$WM_STATE_DIR/private-log-dispatched"
+  WM_PRIVATE_LOG_REQUIRED="${WM_PRIVATE_LOG_FRESH:-0}"
+  if [[ ! -e "$need" && ! -L "$need" ]] &&
+     [[ -e "$dispatch" || -L "$dispatch" || -e "$done" || -L "$done" ]]; then
+    wm_fail "Private log receipt has no matching required marker; stop before writes"
+  fi
+  if [[ -e "$need" || -L "$need" ]]; then
+    WM_PRIVATE_LOG_REQUIRED=1
+    [[ -f "$need" && ! -L "$need" && "$(< "$need")" == "$NODE_ROLE:$NODE_ID" ]] ||
+      wm_fail "Private log bootstrap marker is unsafe or belongs to another node"
+    if [[ -L "$dispatch" || ( -e "$dispatch" && ! -f "$dispatch" ) ]]; then
+      wm_fail "Unsafe private log dispatch receipt"
+    fi
+    if [[ -e "$done" || -L "$done" ]]; then
+      [[ -f "$done" && ! -L "$done" && "$(< "$done")" == "$NODE_ROLE:$NODE_ID" ]] ||
+        wm_fail "Private log verification receipt is unsafe"
+    else
+      if [[ -e "$WM_STATE_DIR/private-log-dispatched" || -L "$WM_STATE_DIR/private-log-dispatched" ]]; then
+        wm_fail "Prior private log dispatch is unreconciled; no repeat or configuration changes"
+      fi
+      WM_PRIVATE_LOG_FRESH=1
+    fi
+  fi
+}
+
+wm_private_entry_seed_admission() {
+  [[ "${WM_ENTRY_PRIVATE:-0}" == 1 ]] || return 0
+  local path="$WM_STATE_DIR/private-entry-seed-dispatched"
+  [[ ! -e "$path" && ! -L "$path" ]] || wm_fail "Private Entry seed already admitted; use repair, not reinstall"
+  if [[ -e "$WM_CONFIG_JSON" || -L "$WM_CONFIG_JSON" ]]; then
+    [[ "${WM_PRIVATE_LOG_REQUIRED:-0}" == 1 && -f "$WM_CONFIG_JSON" && ! -L "$WM_CONFIG_JSON" ]] ||
+      wm_fail "Existing private Entry is outside the fresh install contract"
+    python3 - "$WM_CONFIG_JSON" "$NODE_ID" <<'PY_ENTRY_SEED' ||
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+node = data.get("node", {})
+if (node.get("id") != sys.argv[2] or node.get("role") != "entry" or
+    data.get("panel", {}).get("public_ingress") is not False or
+    any(data.get(key) != [] for key in ("clients", "routes", "exits", "relay_peers"))):
+    raise SystemExit(1)
+PY_ENTRY_SEED
+      wm_fail "Private Entry already has client or route state; no changes made"
+  fi
+}
+
+wm_private_entry_seed_intent() {
+  [[ "${WM_ENTRY_PRIVATE:-0}" == 1 ]] || return 0
+  local path="$WM_STATE_DIR/private-entry-seed-dispatched"
+  (umask 077; set -o noclobber; printf '%s\n' PRIVATE_ENTRY_SEED_V1 > "$path") && sync "$path" ||
+    wm_fail "Could not record one-shot private Entry seed"
+}
+
+wm_record_private_log_bootstrap() {
+  [[ "${WM_PRIVATE_LOG_FRESH:-0}" == 1 ]] || return 0
+  local path="$WM_STATE_DIR/private-log-required"
+  if [[ ! -e "$path" ]]; then
+    (umask 077; set -o noclobber; printf '%s:%s\n' "$NODE_ROLE" "$NODE_ID" > "$path") ||
+      wm_fail "Could not record required private log policy"
+  fi
+}
+
+wm_complete_private_log_bootstrap() {
+  local path="$WM_STATE_DIR/private-log-verified"
+  (umask 077; set -o noclobber; printf '%s:%s\n' "$NODE_ROLE" "$NODE_ID" > "$path") &&
+    sync "$path"
+}
+
+wm_verify_xui_private_log() (
+  umask 077
+  local db pid response
+  db="$(wm_find_xui_db)" && [[ -n "$db" ]] || return 1
+  response="$(mktemp)" || return 1
+  trap 'rm -f -- "$response"' EXIT
+  wm_xui_request_success POST /panel/api/xray/ json '{}' > "$response" || return 1
+  pid="$(systemctl show "$XUI_SERVICE" -p MainPID --value)" || return 1
+  wm_private_log_tool verify "$response" "$db" "$XUI_HOME" "$pid"
+)
+
+wm_prepare_xui_private_log() {
+  wm_private_log_tool prepare || return 1
+  systemctl is-active --quiet logrotate.timer || return 1
+  logrotate --debug --state /dev/null /etc/logrotate.conf >/dev/null 2>&1
+}
+
+wm_bootstrap_xui_private_log() (
+  set -e
+  umask 077
+  local db pid payload response intent before
+  db="$(wm_find_xui_db)" && [[ -n "$db" ]] || return 1
+  response="$(mktemp)" || return 1
+  before=""
+  # The subshell owns these temporary files; no raw response is logged.
+  trap 'rm -f -- "$response"; [[ -z "$before" ]] || rm -f -- "$before"' EXIT
+  wm_private_log_tool empty "$db" || return 1
+  wm_xui_request_success POST /panel/api/xray/ json '{}' > "$response" || return 1
+  pid="$(systemctl show "$XUI_SERVICE" -p MainPID --value)" || return 1
+  if wm_private_log_tool verify "$response" "$db" "$XUI_HOME" "$pid" 2>/dev/null; then
+    return 0
+  fi
+  payload="$(wm_private_log_tool payload "$response")" || return 1
+  before="$(mktemp)" || return 1
+  cp -- "$response" "$before" || return 1
+  intent="$WM_STATE_DIR/private-log-dispatched"
+  (set -o noclobber; printf '%s\n' PRIVATE_XRAY_LOG_V1 > "$intent") || {
+    wm_warn "Private Xray log change already dispatched; reconcile without repeating"
+    return 1
+  }
+  sync "$intent" || return 1
+  wm_xui_request_success POST /panel/api/xray/update form "$payload" >/dev/null || return 1
+  systemctl restart "$XUI_SERVICE" || return 1
+  wm_xui_wait_ready || return 1
+  wm_xui_request_success POST /panel/api/xray/ json '{}' > "$response" || return 1
+  wm_private_log_tool compare "$before" "$response" || return 1
+  pid="$(systemctl show "$XUI_SERVICE" -p MainPID --value)" || return 1
+  # Panel readiness may precede the core opening its sink. Use the same
+  # read-back snapshot and PID; do not dispatch the write a second time.
+  local attempt
+  for ((attempt=1; attempt<12; attempt++)); do
+    wm_private_log_tool verify "$response" "$db" "$XUI_HOME" "$pid" 2>/dev/null && return 0
+    sleep 1
+  done
+  wm_private_log_tool verify "$response" "$db" "$XUI_HOME" "$pid"
+)
 
 wm_configure_3xui_panel() {
   wm_info "Inspecting 3X-UI panel installation"

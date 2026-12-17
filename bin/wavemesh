@@ -43,7 +43,13 @@ case "${1:-}" in
     fi
     load_config; case "${NODE_ROLE:-standalone}" in entry) "$0" cascade health ;; exit) systemctl is-active --quiet nginx && ok "nginx active" || fail "nginx inactive"; systemctl is-active --quiet x-ui && ok "3X-UI active" || fail "3X-UI inactive"; [[ -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]] && ok "SSL certificate exists" || fail "SSL missing"; [[ -n "${PANEL_TOKEN:-}" ]] && ok "3X-UI bearer API token present" || fail "3X-UI bearer API token missing"; curl -fsS --max-time 5 "http://127.0.0.1:${PANEL_PORT}${PANEL_PATH}" >/dev/null 2>&1 && ok "3X-UI panel reachable on loopback" || fail "3X-UI panel is not reachable on loopback"; ok "Exit diagnostics OK; client subscription is not applicable" ;; standalone) systemctl is-active --quiet nginx && ok "nginx active" || fail "nginx inactive"; [[ -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]] && ok "SSL certificate exists" || fail "SSL missing"; validate_subscription ;; *) fail "Unsupported node role: ${NODE_ROLE}" ;; esac ;;
   validate-subscription) validate_subscription ;;
-  repair) case "${2:-}" in --nginx) nginx -t && systemctl reload nginx && ok "nginx reloaded" ;; --ssl) load_config; certbot renew --dry-run ;; --subscriptions) validate_subscription ;; *) fail "Usage: wavemesh repair --nginx|--ssl|--subscriptions" ;; esac ;;
+  repair) case "${2:-}" in --nginx)
+    source "$WM_LIB_DIR/lib/private_entry_repair.sh"
+    wm_private_entry_repair_guard "$WM_STATE_DIR" /etc/nginx/sites-available/wavemesh-node.conf &&
+    wm_private_entry_repair_effective "$WM_STATE_DIR" /etc/nginx/sites-available/wavemesh-node.conf \
+      /etc/nginx/sites-enabled/wavemesh-node.conf /etc/nginx/wavemesh-managed-locations.conf ||
+      fail "Private Entry effective vhost differs from accepted configuration; refusing reload"
+    nginx -t && systemctl reload nginx && ok "nginx reloaded" ;; --ssl) load_config; certbot renew --dry-run ;; --subscriptions) validate_subscription ;; *) fail "Usage: wavemesh repair --nginx|--ssl|--subscriptions" ;; esac ;;
   *) cat <<'EOF'
 Usage:
   wavemesh show-report

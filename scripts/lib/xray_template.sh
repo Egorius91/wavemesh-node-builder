@@ -41,8 +41,24 @@ wm_xray_policy_preflight() {
     rm -f "$file"
     return 1
   fi
+  if ! wm_xray_assert_bootstrap_runtime "$file"; then
+    rm -f "$file"
+    return 1
+  fi
   WM_XRAY_PREFLIGHT_FILE="$file"
   export WM_XRAY_PREFLIGHT_FILE
+}
+
+wm_xray_assert_bootstrap_runtime() {
+  local required="$WM_STATE_DIR/private-log-required" verified="$WM_STATE_DIR/private-log-verified"
+  [[ -e "$required" || -L "$required" ]] || return 0
+  [[ -f "$required" && ! -L "$required" && -f "$verified" && ! -L "$verified" ]] || return 1
+  [[ "$(< "$required")" == "$NODE_ROLE:${NODE_ID:-}" && "$(< "$verified")" == "$(< "$required")" ]] || return 1
+  local pid
+  pid="$(systemctl show x-ui -p MainPID --value)" || return 1
+  systemctl is-active --quiet logrotate.timer || return 1
+  python3 -B "${WM_XRAY_TEMPLATE_TOOL%/*}/private_log_bootstrap.py" verify-template \
+    "$1" /etc/x-ui/x-ui.db /usr/local/x-ui "$pid" >/dev/null 2>&1
 }
 
 # A safe effective snapshot is insufficient if restoring SQLite would start
