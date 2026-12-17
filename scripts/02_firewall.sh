@@ -32,10 +32,16 @@ wm_check_private_exit_firewall() {
   printf '%s\n' "$listeners" |
     python3 "$WM_EXIT_FIREWALL_TOOL" listeners "$PANEL_PORT" "$@" ||
     wm_fail "Unexpected public Exit listener; no acceptance"
+  local mode=rules
+  if [[ "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then
+    mode=entry
+    [[ "$phase" != final ]] || phase=web443
+  fi
   printf '%s\n' "$rules" |
     SSH_CONNECTION="${SSH_CONNECTION:-}" WM_EXIT_SOCKET_ROWS="$listeners" \
-      python3 "$WM_EXIT_FIREWALL_TOOL" rules "$phase" "$PANEL_PORT" "$@" ||
-    wm_fail "Private Exit UFW policy does not match allowed ingress"
+      WM_PRIVATE_ENTRY_DNS_IPS="${WM_PRIVATE_ENTRY_DNS_IPS:-}" \
+      python3 "$WM_EXIT_FIREWALL_TOOL" "$mode" "$phase" "$PANEL_PORT" "$@" ||
+    wm_fail "Private node UFW policy does not match allowed ingress"
 }
 
 wm_verify_firewall() {
@@ -46,7 +52,11 @@ wm_verify_firewall() {
     wm_fail "UFW inactive; configure and verify the existing SSH ACL before installation"
   rules="$(LC_ALL=C ufw status numbered)" || wm_fail "Cannot read installed UFW rules"
   grep -qx 'Status: active' <<< "$rules" || wm_fail "UFW rules unavailable"
-  if [[ "${WM_EXIT_PRIVATE:-0}" == 1 ]]; then
+  if [[ "${WM_EXIT_PRIVATE:-0}" == 1 || "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then
+    if [[ "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then
+      grep -Eq '^Default: deny \(incoming\), [^,]+ \(outgoing\), deny \(routed\)$' <<< "$defaults" ||
+        wm_fail "Private Entry requires default-deny input and routed traffic"
+    fi
     grep -Eq '^Default: deny \(incoming\),' <<< "$defaults" ||
       wm_fail "Private Exit requires default-deny incoming UFW"
     wm_check_private_exit_firewall "$phase" "$rules" "$@"
@@ -75,15 +85,60 @@ wm_setup_firewall() {
   wm_verify_firewall before "${ssh_ports[@]}"
   # Do not enable/reset UFW or add any SSH allow: local sshd and an open
   # session are not authorization to create a wider management ACL.
-  for port in 80 443; do
-    LC_ALL=C ufw allow "$port/tcp" >/dev/null || wm_fail "UFW could not allow TCP $port"
-  done
   for port in "$PANEL_PORT" 2096; do
     LC_ALL=C ufw insert 1 deny "$port/tcp" >/dev/null || wm_fail "UFW could not deny a private TCP port"
   done
-  wm_verify_firewall final "${ssh_ports[@]}"
+  if [[ "${WM_ENTRY_PRIVATE:-0}" == 1 ]]; then
+    wm_verify_firewall fenced "${ssh_ports[@]}"
+  else
+    for port in 80 443; do
+      LC_ALL=C ufw allow "$port/tcp" >/dev/null || wm_fail "UFW could not allow TCP $port"
+    done
+    wm_verify_firewall final "${ssh_ports[@]}"
+  fi
   WM_FIREWALL_SSH_PORTS=("${ssh_ports[@]}")
   wm_info "UFW inventory checked; SSH ACL unchanged"
+}
+
+wm_publish_private_entry_port() {
+  local port="$1"
+  case "$port" in 80|443) ;; *) wm_fail "Invalid private Entry publish port";; esac
+  nginx -t || wm_fail "Refusing to publish invalid private Entry nginx configuration"
+  systemctl is-active --quiet nginx || wm_fail "Refusing to publish inactive private Entry nginx"
+  if [[ "$port" == 443 ]]; then
+    # Freeze the visible vhost and verify the include from the actual nginx parse.
+    wm_private_entry_repair_guard "$WM_STATE_DIR" /etc/nginx/sites-available/wavemesh-node.conf &&
+      wm_private_entry_repair_effective "$WM_STATE_DIR" /etc/nginx/sites-available/wavemesh-node.conf \
+        /etc/nginx/sites-enabled/wavemesh-node.conf /etc/nginx/wavemesh-managed-locations.conf ||
+      wm_fail "Private Entry effective vhost verification failed"
+    wm_xui_port_is_loopback "$PANEL_PORT" || wm_fail "Refusing to publish Entry with a non-loopback panel"
+    wm_xui_local_ready || wm_fail "Refusing to publish Entry with incomplete local management"
+  fi
+  wm_verify_firewall fenced "${WM_FIREWALL_SSH_PORTS[@]}"
+  if [[ "$port" == 80 ]]; then
+    wm_verify_firewall pre80 "${WM_FIREWALL_SSH_PORTS[@]}"
+    LC_ALL=C ufw allow 80/tcp >/dev/null || wm_fail "UFW could not allow TCP 80"
+  else
+    local address previous="${WM_PRIVATE_ENTRY_DNS_IPS:-}"
+    local -a installed=()
+    wm_validate_dns
+    [[ -n "$previous" && "$previous" == "$WM_PRIVATE_ENTRY_DNS_IPS" ]] ||
+      wm_fail "Private Entry DNS changed during install; HTTPS remains closed"
+    wm_verify_firewall pre443 "${WM_FIREWALL_SSH_PORTS[@]}"
+    while IFS= read -r address; do
+      [[ -n "$address" ]] || continue
+      if ! LC_ALL=C ufw allow in proto tcp to "$address" port 443 >/dev/null; then
+        local keeper
+        for keeper in "${installed[@]}"; do
+          LC_ALL=C ufw --force delete allow in proto tcp to "$keeper" port 443 >/dev/null ||
+            wm_warn "Automatic HTTPS rollback failed; close provider ingress and reconcile UFW"
+        done
+        wm_fail "UFW could not allow a verified HTTPS destination"
+      fi
+      installed+=("$address")
+    done <<< "$WM_PRIVATE_ENTRY_DNS_IPS"
+  fi
+  wm_verify_firewall "web$port" "${WM_FIREWALL_SSH_PORTS[@]}"
 }
 
 wm_check_provider_ports_hint() {

@@ -153,8 +153,9 @@ def audit(rows, phase, panel, sockets="", ssh_ports=(), session=""):
     blocked = {panel, 2096}
     inventory = list(rules(rows))
     explicit = {(f, p, a) for f, p, a, d, src, _ in inventory if d == "IN" and src == "Anywhere"}
-    if phase in ("final", "legacy"):
-        required = {(f, p, "ALLOW") for f in (4, 6) for p in WEB_PORTS}
+    if phase in ("final", "legacy", "fenced", "web80", "web443"):
+        requested = WEB_PORTS if phase in ("final", "legacy", "web443") else {80} if phase == "web80" else set()
+        required = {(f, p, "ALLOW") for f in (4, 6) for p in requested}
         required |= {(f, p, "DENY") for f in (4, 6) for p in blocked}
         if not required <= explicit:
             raise ValueError("missing IPv4/IPv6 web allow or private-port deny")
@@ -195,6 +196,67 @@ def audit(rows, phase, panel, sockets="", ssh_ports=(), session=""):
             raise ValueError("no pre-existing SSH ACL matches the current source")
 
 
+def audit_private_entry(rows, phase, panel, sockets="", ssh_ports=(), session="", published=""):
+    """Audit the ordered IPv4/v6 input ACL of a fresh Entry."""
+    allowed_addresses = {ipaddress.ip_address(line) for line in published.splitlines() if line}
+    if not any(addr.version == 4 for addr in allowed_addresses):
+        raise ValueError("private Entry does not have a verified IPv4 address")
+    opened = set()
+    normalized = []
+    for line in rows.splitlines():
+        if not line.lstrip().startswith("["):
+            normalized.append(line)
+            continue
+        row = RULE.fullmatch(line.strip().split(" #", 1)[0].rstrip())
+        if row is None:
+            raise ValueError("unrecognized private Entry UFW rule")
+        dest, action, direction, source = row.groups()
+        target = FAMILY_MARK.sub("", dest)
+        qualified = re.fullmatch(r"([^ ]+) (443/tcp)", target)
+        https = target == "443/tcp" or qualified is not None
+        if https and action in {"ALLOW", "LIMIT"} and direction == "IN":
+            if phase != "web443":
+                raise ValueError("private Entry HTTPS opened before web443")
+            if qualified is None or action != "ALLOW" or FAMILY_MARK.sub("", source) != "Anywhere":
+                raise ValueError("private Entry HTTPS must target an exact DNS address")
+            network = ipaddress.ip_network(qualified[1], strict=True)
+            addr = network.network_address
+            if (network.prefixlen != network.max_prefixlen or addr not in allowed_addresses or
+                    bool(FAMILY_MARK.search(dest) or FAMILY_MARK.search(source)) != (addr.version == 6) or
+                    addr in opened):
+                raise ValueError("unexpected private Entry HTTPS target")
+            opened.add(addr)
+            line = line.replace(qualified[1] + " ", "", 1)
+        normalized.append(line)
+    if phase == "web443" and opened != allowed_addresses:
+        raise ValueError("not all approved private Entry HTTPS targets are open")
+    mode = "before" if phase == "before" else "fenced" if phase in {"fenced", "pre80"} else "web80"
+    canonical = "\n".join(normalized)
+    audit(canonical, mode, panel, sockets, ssh_ports, session)
+    inventory = list(rules(canonical))
+    if phase != "before":
+        for family in (4, 6):
+            for port in (panel, 2096):
+                first = next((item for item in inventory
+                              if item[0] == family and item[1] == port and item[3] == "IN"), None)
+                if first is None or first[2] != "DENY" or first[4] != "Anywhere":
+                    raise ValueError("private port deny is not first in its family")
+    expected = ({80, 443} if phase in {"pre443", "web443"} else
+                {80} if phase in {"pre80", "web80"} else set())
+    observed = set()
+    for line in sockets.splitlines():
+        fields = line.split()
+        if len(fields) >= 7 and fields[0] == "tcp" and '("nginx"' in " ".join(fields[6:]):
+            addr, _, port = endpoint(fields[4])
+            if addr is None:
+                raise ValueError("nginx listen family is ambiguous")
+            if addr.is_unspecified or addr in allowed_addresses:
+                observed.add((addr.version, port))
+    families = {4, 6}
+    if not {(family, port) for family in families for port in expected} <= observed:
+        raise ValueError("private Entry missing expected dual-stack nginx listener")
+
+
 if __name__ == "__main__":
     try:
         mode = sys.argv[1]
@@ -203,7 +265,11 @@ if __name__ == "__main__":
             public_ssh(rows, {int(p) for p in sys.argv[3:]})
         elif mode == "legacy":
             audit(rows, "legacy", int(sys.argv[2]))
-        elif mode == "rules" and sys.argv[2] in {"before", "final"}:
+        elif mode == "entry" and sys.argv[2] in {"before", "fenced", "pre80", "web80", "pre443", "web443"}:
+            audit_private_entry(rows, sys.argv[2], int(sys.argv[3]), os.environ.get("WM_EXIT_SOCKET_ROWS", ""),
+                                tuple(map(int, sys.argv[4:])), os.environ.get("SSH_CONNECTION", ""),
+                                os.environ.get("WM_PRIVATE_ENTRY_DNS_IPS", ""))
+        elif mode == "rules" and sys.argv[2] in {"before", "final", "fenced", "web80", "web443"}:
             audit(rows, sys.argv[2], int(sys.argv[3]), os.environ.get("WM_EXIT_SOCKET_ROWS", ""),
                   tuple(map(int, sys.argv[4:])), os.environ.get("SSH_CONNECTION", ""))
         else:

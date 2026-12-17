@@ -33,6 +33,7 @@ CLIENT_UUIDS=""
 PEXELS_API_KEY="${PEXELS_API_KEY:-}"
 SITE_THEME="${SITE_THEME:-auto}"
 NODE_ROLE="standalone"
+WM_PRIVATE_ENTRY_REQUESTED=0
 NODE_ID=""
 NODE_COUNTRY=""
 NODE_CITY=""
@@ -87,6 +88,7 @@ wm_parse_args() {
       --pexels-key) PEXELS_API_KEY="${2:-}"; shift 2 ;;
       --site-theme) SITE_THEME="${2:-auto}"; shift 2 ;;
       --role) NODE_ROLE="${2:-}"; shift 2 ;;
+      --private-entry-panel) WM_PRIVATE_ENTRY_REQUESTED=1; shift ;;
       --node-id) NODE_ID="${2:-}"; shift 2 ;;
       --country) NODE_COUNTRY="${2:-}"; shift 2 ;;
       --city) NODE_CITY="${2:-}"; shift 2 ;;
@@ -95,7 +97,7 @@ wm_parse_args() {
       -h|--help)
         cat <<EOF
 Usage: sudo bash install.sh [--role standalone|entry|exit] [--node-id ID] [--country CC] [--city TEXT] --domain example.com --email admin@example.com [--clients 1] [--pexels-key KEY] [--site-theme THEME]
-Optional fresh Entry only: --incy-routing-source HTTPS_URL [--incy-routing-publisher]
+Optional fresh Entry only: --private-entry-panel, --incy-routing-source HTTPS_URL [--incy-routing-publisher]
 EOF
         exit 0
         ;;
@@ -237,7 +239,7 @@ wm_write_config_json() {
   installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   hostname="$(hostname)"
   timezone="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
-  INCY_ROUTING_SOURCE="$INCY_ROUTING_SOURCE" WM_EXIT_PRIVATE="${WM_EXIT_PRIVATE:-0}" python3 - <<PY
+  INCY_ROUTING_SOURCE="$INCY_ROUTING_SOURCE" WM_EXIT_PRIVATE="${WM_EXIT_PRIVATE:-0}" WM_ENTRY_PRIVATE="${WM_ENTRY_PRIVATE:-0}" python3 - <<PY
 import json,os
 cfg = {
   "schema_version": 2,
@@ -259,8 +261,10 @@ cfg = {
   "relay_peers": [],
   "diagnostics": {"last_check": None, "status": "pending"}
 }
-if cfg["node"]["role"] == "exit" and os.environ["WM_EXIT_PRIVATE"] == "1":
+if ((cfg["node"]["role"] == "exit" and os.environ["WM_EXIT_PRIVATE"] == "1")
+        or (cfg["node"]["role"] == "entry" and os.environ["WM_ENTRY_PRIVATE"] == "1")):
     cfg["panel"]["public_ingress"] = False
+    cfg["panel"]["public_url"] = ""
 if cfg["node"]["role"] in ("entry", "standalone"):
     cfg["network"]["subscription"]["edge_v1"] = True
 if os.environ["INCY_ROUTING_SOURCE"]:
