@@ -208,7 +208,7 @@ wm_ensure_root() {
 
 wm_prepare_state_dir() {
   mkdir -p "$WM_STATE_DIR" "$WM_SITE_DIR" "$WM_SUB_DIR" "$WM_CERTBOT_DIR" "$WM_STATE_DIR/backups"
-  chmod 700 "$WM_STATE_DIR"
+  chmod 700 "$WM_STATE_DIR" "$WM_STATE_DIR/backups"
 }
 
 wm_generate_random_values() {
@@ -237,7 +237,7 @@ wm_write_config_json() {
   installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   hostname="$(hostname)"
   timezone="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
-  INCY_ROUTING_SOURCE="$INCY_ROUTING_SOURCE" python3 - <<PY
+  INCY_ROUTING_SOURCE="$INCY_ROUTING_SOURCE" WM_EXIT_PRIVATE="${WM_EXIT_PRIVATE:-0}" python3 - <<PY
 import json,os
 cfg = {
   "schema_version": 2,
@@ -259,6 +259,8 @@ cfg = {
   "relay_peers": [],
   "diagnostics": {"last_check": None, "status": "pending"}
 }
+if cfg["node"]["role"] == "exit" and os.environ["WM_EXIT_PRIVATE"] == "1":
+    cfg["panel"]["public_ingress"] = False
 if cfg["node"]["role"] in ("entry", "standalone"):
     cfg["network"]["subscription"]["edge_v1"] = True
 if os.environ["INCY_ROUTING_SOURCE"]:

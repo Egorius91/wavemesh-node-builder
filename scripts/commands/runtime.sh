@@ -145,7 +145,20 @@ wm_runtime_apply_public_state() {
   local transaction="$1"
   if [[ "$(wm_subscription_backend "$WM_RUNTIME_CANDIDATE")" == "xui-native" ]]; then
     wm_nginx_apply_desired "$WM_RUNTIME_CANDIDATE" "$transaction" || return 1
-    wm_native_validate_public "$WM_RUNTIME_CANDIDATE" || return 1
+    local ingress
+    ingress="$(python3 - "$WM_RUNTIME_CANDIDATE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    config = json.load(source)
+private_exit = config.get("node", {}).get("role") == "exit" and config.get("panel", {}).get("public_ingress") is False
+print("private-exit" if private_exit else "legacy")
+PY
+)" || return 1
+    if [[ "$ingress" == private-exit ]]; then
+      wm_native_require_capabilities "$WM_RUNTIME_CANDIDATE" || return 1
+    else
+      wm_native_validate_public "$WM_RUNTIME_CANDIDATE" || return 1
+    fi
     return 0
   fi
   wm_subscription_install_files "$WM_RUNTIME_PREPARED" "$WM_RUNTIME_SUB_BACKUP"

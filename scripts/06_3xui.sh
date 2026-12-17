@@ -381,7 +381,7 @@ cfg.setdefault("installation", {}).setdefault("xui", {}).update({
   "status": "$status"
 })
 cfg["panel"]["internal_url"] = "http://127.0.0.1:$PANEL_PORT$PANEL_PATH"
-cfg["panel"]["public_url"] = "https://$DOMAIN$PANEL_PATH"
+cfg["panel"]["public_url"] = "" if cfg["panel"].get("public_ingress") is False else "https://$DOMAIN$PANEL_PATH"
 with open(path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
     f.write("\n")
@@ -423,7 +423,13 @@ wm_configure_3xui_panel() {
   db="$(wm_find_xui_db || true)"
   if [[ -n "$db" ]]; then
     mkdir -p "$WM_STATE_DIR/backups"
-    cp "$db" "$WM_STATE_DIR/backups/x-ui.$(date +%Y%m%d%H%M%S).db.bak" || true
+    local backup
+    backup="$(mktemp "$WM_STATE_DIR/backups/x-ui.$(date +%Y%m%d%H%M%S).XXXXXX.db.bak")" ||
+      wm_fail "Could not create a private 3X-UI backup"
+    if ! cp -- "$db" "$backup"; then
+      rm -f -- "$backup"
+      wm_fail "Could not preserve the 3X-UI database backup"
+    fi
     echo "XUI_DB=\"${db}\"" >> "$WM_STATE_DIR/config.env"
     wm_success "Detected 3X-UI database: $db"
   else

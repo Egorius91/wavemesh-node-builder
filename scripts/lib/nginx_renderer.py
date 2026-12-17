@@ -70,7 +70,40 @@ def panel_log_prefixes(config):
     return tuple(base + "panel/api/server/" + family + "/"
                  for family in ("logs", "xraylogs"))
 
+def render_private_exit(config, additional_native_path, native_alias, additional_native_port):
+    if any(v is not None for v in (additional_native_path, native_alias, additional_native_port)):
+        raise ValueError("private Exit does not publish managed subscription routes")
+    panel = config["panel"]
+    panel_prefix = panel["path"]
+    # Reuse the native panel's literal-segment validation.
+    panel_log_prefixes(config)
+    reserved = (panel_prefix, "/.well-known/", "/sub/")
+    private_ports = {80, 443, 2096, int(panel["listen_port"]),
+                     int(config.get("network", {}).get("subscription", {}).get("local_port", 2096))}
+    seen = set()
+    blocks = []
+    for peer in sorted(config.get("relay_peers", []), key=lambda x: x["id"]):
+        if not peer.get("enabled", True):
+            continue
+        inbound = peer["inbound"]
+        path = inbound["public_path"]
+        port = int(inbound["local_port"])
+        if (not re.fullmatch(r"/relay/[A-Za-z0-9]{18}/", path)
+                or path in seen
+                or any(path.startswith(prefix) or prefix.startswith(path) for prefix in reserved)):
+            raise ValueError("private Exit relay path overlaps a reserved or invalid path")
+        if not 1024 <= port <= 65535 or port in private_ports:
+            raise ValueError("private Exit relay cannot proxy a private or invalid port")
+        seen.add(path)
+        blocks.append(render_location(path, port, peer.get("allowed_entry_ips", []), stream_timeouts=True))
+    return "access_log off;\nerror_log /dev/null;\n" + "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
 def render(config,additional_native_path=None,native_alias=None,additional_native_port=None):
+    if config.get("panel", {}).get("public_ingress") is False:
+        if config.get("node", {}).get("role") != "exit":
+            raise ValueError("private panel ingress policy is defined only for Exit")
+        return render_private_exit(config, additional_native_path, native_alias, additional_native_port)
     log_prefixes = panel_log_prefixes(config)
     subscription_path=configured_subscription_base(config)
     seen={config.get("panel",{}).get("path"),config.get("network",{}).get("xhttp",{}).get("path")}; blocks=[]
