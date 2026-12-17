@@ -26,7 +26,11 @@ main() {
   wm_collect_inputs
   # Must run before creating state, changing packages or touching an old panel.
   wm_incy_install_admission
+  wm_select_install_ingress_mode /etc/nginx/sites-available/wavemesh-node.conf \
+    /etc/nginx/sites-enabled/wavemesh-node.conf /etc/x-ui /usr/local/x-ui \
+    /etc/systemd/system/x-ui.service /opt/wavemesh-node-agent
   wm_prepare_state_dir
+  wm_record_install_ingress_mode
   wm_preflight_os
   wm_detect_public_ip
   wm_validate_dns
@@ -58,6 +62,9 @@ main() {
       wm_info "Entry base installed; add Exit manifests with wavemesh cascade add-exit"
       ;;
     exit)
+      wm_verify_firewall final "${WM_FIREWALL_SSH_PORTS[@]}"
+      wm_xui_port_is_loopback "$PANEL_PORT" || wm_fail "Exit panel must listen only on IPv4 loopback"
+      wm_xui_local_ready || wm_fail "Exit panel or local subscription endpoint is not ready"
       wm_info "Exit base installed; create relay peers with wavemesh exit peer create"
       ;;
   esac
