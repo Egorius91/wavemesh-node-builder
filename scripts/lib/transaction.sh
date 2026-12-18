@@ -70,8 +70,12 @@ PY
 wm_transaction_begin() {
   local operation="$1" protocol="${2:-}" transaction pending=""
   local begin_args=()
-  [[ -z "$protocol" || ( "$protocol" == prepared-v1 && "$operation" == auto-prepared-reconcile ) ]] || { wm_fail "Unsupported transaction protocol"; return 1; }
-  [[ -z "$protocol" ]] || begin_args+=(--prepared)
+  case "$protocol:$operation" in
+    :*) ;;
+    prepared-v1:auto-prepared-reconcile) begin_args+=(--prepared);;
+    exit-peer-add-v1:exit-peer-create) begin_args+=(--exit-peer-add);;
+    *) wm_fail "Unsupported transaction protocol"; return 1;;
+  esac
   if ! pending="$(python3 "$WM_TRANSACTION_TOOL" check --root "$WM_TRANSACTION_ROOT")"; then
     wm_fail "Incomplete transaction detected: ${pending}. Run: wavemesh transaction recover --id ${pending}"
   fi
@@ -87,7 +91,7 @@ wm_transaction_begin() {
   WM_ACTIVE_TRANSACTION="$transaction"; export WM_ACTIVE_TRANSACTION
   trap 'wm_transaction_exit_handler $?' EXIT
   trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-  if [[ -z "$protocol" ]]; then
+  if [[ "$protocol" != prepared-v1 ]]; then
     wm_transaction_snapshot "$transaction" || wm_fail "Could not capture transaction backups"
   fi
 }

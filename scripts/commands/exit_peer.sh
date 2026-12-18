@@ -9,7 +9,7 @@ wm_exit_peer_create() {
   [[ -n "$entry_id" && -n "$display_name" && -n "$output" ]] || wm_fail "Usage: wavemesh exit peer create --entry-id ID [--entry-ip IP] --display-name TEXT --output FILE"
   output_dir="$(dirname "$output")"; [[ -d "$output_dir" && -w "$output_dir" ]] || wm_fail "Manifest output directory is not writable: $output_dir"
   [[ ! -e "$output" && ! -L "$output" ]] || wm_fail "Refusing to overwrite existing manifest: $output"
-  wm_lock_mutation "exit-peer-create"; wm_load_config; wm_require_exit_role; wm_transaction_begin "exit-peer-create-v2"; transaction="$WM_ACTIVE_TRANSACTION"
+  wm_lock_mutation "exit-peer-create"; wm_load_config; wm_require_exit_role; wm_transaction_begin "exit-peer-create" exit-peer-add-v1; transaction="$WM_ACTIVE_TRANSACTION"
   admission="$(dirname "$WM_EXIT_PEER_TOOL")/exit_peer_admission.py"
   port="$(wm_random_port 22000 28999)"; path="/relay/$(wm_random_alnum 18)/"; uuid="$(cat /proc/sys/kernel/random/uuid)"; tag="wm-relay-${entry_id}"
   clients="$transaction/clients.json"; desired="$transaction/inbound.json"; candidate="$transaction/config.candidate.json"; manifest="$transaction/manifest.secret.json"
