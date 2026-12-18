@@ -172,6 +172,8 @@ def begin(root, operation, pid, *, prepared=False):
     transaction_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
     if prepared:
         transaction_id += prepared_reader.PREPARED_SUFFIX
+    elif operation == "exit-peer-create-v2":
+        transaction_id += "-exit-peer-add-v1"
     path = root / transaction_id
     path.mkdir(mode=0o700)
     _sync_directory(root)
