@@ -159,7 +159,9 @@ def admit(root):
                 _sync_directory(directory)
 
 
-def begin(root, operation, pid, *, prepared=False):
+def begin(root, operation, pid, *, prepared=False, exit_peer_add=False):
+    if exit_peer_add and (prepared or operation != "exit-peer-create"):
+        raise ValueError("Invalid add-only transaction operation")
     if prepared:
         from prepared_completion import _require_node_owner
         _require_node_owner()
@@ -172,6 +174,8 @@ def begin(root, operation, pid, *, prepared=False):
     transaction_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
     if prepared:
         transaction_id += prepared_reader.PREPARED_SUFFIX
+    elif exit_peer_add:
+        transaction_id += "-exit-peer-add-v1"
     path = root / transaction_id
     path.mkdir(mode=0o700)
     _sync_directory(root)
@@ -295,7 +299,9 @@ def main():
         if name in ("prune", "prune-backups"): child.add_argument("--keep", type=int, default=20)
     begin_parser = sub.add_parser("begin")
     begin_parser.add_argument("--root", required=True); begin_parser.add_argument("--operation", required=True); begin_parser.add_argument("--pid", required=True, type=int)
-    begin_parser.add_argument("--prepared", action="store_true")
+    begin_mode = begin_parser.add_mutually_exclusive_group()
+    begin_mode.add_argument("--prepared", action="store_true")
+    begin_mode.add_argument("--exit-peer-add", action="store_true")
     abort_parser = sub.add_parser("prepared-abort")
     abort_parser.add_argument("--transaction", required=True)
     mark_parser = sub.add_parser("mark")
@@ -330,7 +336,8 @@ def main():
         if not pending: raise SystemExit("no incomplete transaction")
         print(pending[0]["id"])
     elif args.command == "begin":
-        try: print(begin(args.root, args.operation, args.pid, prepared=args.prepared))
+        try: print(begin(args.root, args.operation, args.pid, prepared=args.prepared,
+                         exit_peer_add=args.exit_peer_add))
         except RuntimeError as error: raise SystemExit(str(error)) from error
     elif args.command == "mark": mark(args.transaction, args.status, args.message)
     elif args.command == "prepared-abort":

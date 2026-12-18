@@ -70,8 +70,12 @@ PY
 wm_transaction_begin() {
   local operation="$1" protocol="${2:-}" transaction pending=""
   local begin_args=()
-  [[ -z "$protocol" || ( "$protocol" == prepared-v1 && "$operation" == auto-prepared-reconcile ) ]] || { wm_fail "Unsupported transaction protocol"; return 1; }
-  [[ -z "$protocol" ]] || begin_args+=(--prepared)
+  case "$protocol:$operation" in
+    :*) ;;
+    prepared-v1:auto-prepared-reconcile) begin_args+=(--prepared);;
+    exit-peer-add-v1:exit-peer-create) begin_args+=(--exit-peer-add);;
+    *) wm_fail "Unsupported transaction protocol"; return 1;;
+  esac
   if ! pending="$(python3 "$WM_TRANSACTION_TOOL" check --root "$WM_TRANSACTION_ROOT")"; then
     wm_fail "Incomplete transaction detected: ${pending}. Run: wavemesh transaction recover --id ${pending}"
   fi
@@ -87,7 +91,7 @@ wm_transaction_begin() {
   WM_ACTIVE_TRANSACTION="$transaction"; export WM_ACTIVE_TRANSACTION
   trap 'wm_transaction_exit_handler $?' EXIT
   trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-  if [[ -z "$protocol" ]]; then
+  if [[ "$protocol" != prepared-v1 ]]; then
     wm_transaction_snapshot "$transaction" || wm_fail "Could not capture transaction backups"
   fi
 }
@@ -169,6 +173,13 @@ wm_transaction_wait_xui() {
 wm_transaction_rollback() {
   local transaction="$1" message="${2:-automatic rollback}" failed=0 db="" nginx_conf="${WM_NGINX_MANAGED_CONF:-/etc/nginx/wavemesh-managed-locations.conf}"
   trap - EXIT INT TERM HUP
+  if [[ "${transaction##*/}" == *-exit-peer-add-v1 ||
+        -e "$transaction/exit-peer.add-intent.json" || -L "$transaction/exit-peer.add-intent.json" ]]; then
+    # Recovery is read-only reconciliation first, never whole-DB restore.
+    python3 "$WM_TRANSACTION_TOOL" mark --transaction "$transaction" --status rollback_failed --message "Exit peer outcome retained; reconcile before any further changes" || true
+    wm_warn "Exit peer automatic snapshot restore is forbidden; reconcile manually without repeating"
+    return 1
+  fi
   if [[ "${transaction##*/}" == *-prepared-v1 ]]; then
     # Only a verified pre-effect disposition may close the new protocol.
     # Malformed bootstrap or any pending/request/reply remains fenced debt.
@@ -229,7 +240,16 @@ wm_transaction_exit_handler() {
   local status="$1"
   trap - EXIT INT TERM HUP
   if (( status != 0 )) && [[ -n "${WM_ACTIVE_TRANSACTION:-}" ]]; then
-    if ! wm_transaction_rollback "$WM_ACTIVE_TRANSACTION" "command exited with status ${status}"; then wm_warn "Automatic rollback failed; run wavemesh transaction recover --id $(basename "$WM_ACTIVE_TRANSACTION")"; fi
+    if [[ "${WM_ACTIVE_TRANSACTION##*/}" == *-exit-peer-add-v1 &&
+          ! -e "$WM_ACTIVE_TRANSACTION/exit-peer.add-intent.json" &&
+          ! -L "$WM_ACTIVE_TRANSACTION/exit-peer.add-intent.json" ]]; then
+      python3 "$WM_TRANSACTION_TOOL" mark --transaction "$WM_ACTIVE_TRANSACTION" --status rolled_back --message "Exit peer stopped before dispatch; no snapshot restored" ||
+        wm_warn "Could not record pre-dispatch stop; inspect the transaction"
+    elif [[ "${WM_ACTIVE_TRANSACTION##*/}" == *-exit-peer-add-v1 ]]; then
+      wm_transaction_rollback "$WM_ACTIVE_TRANSACTION" || true
+    elif ! wm_transaction_rollback "$WM_ACTIVE_TRANSACTION" "command exited with status ${status}"; then
+      wm_warn "Automatic rollback failed; run wavemesh transaction recover --id $(basename "$WM_ACTIVE_TRANSACTION")"
+    fi
   fi
   [[ -z "${WM_XRAY_PREFLIGHT_FILE:-}" ]] || rm -f "$WM_XRAY_PREFLIGHT_FILE"
   exit "$status"
@@ -239,7 +259,7 @@ wm_transaction_commit() {
   local transaction="${1:-$WM_ACTIVE_TRANSACTION}"
   find "$transaction" -type d -exec chmod 700 {} +
   find "$transaction" -type f -exec chmod 600 {} +
-  python3 "$WM_TRANSACTION_TOOL" mark --transaction "$transaction" --status committed
+  python3 "$WM_TRANSACTION_TOOL" mark --transaction "$transaction" --status committed || return 1
   WM_ACTIVE_TRANSACTION=""; trap - EXIT INT TERM HUP
   [[ -z "${WM_XRAY_PREFLIGHT_FILE:-}" ]] || rm -f "$WM_XRAY_PREFLIGHT_FILE"
   python3 "$WM_TRANSACTION_TOOL" prune --root "$WM_TRANSACTION_ROOT" --keep "$WM_TRANSACTION_KEEP"
