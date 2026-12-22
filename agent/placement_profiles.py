@@ -36,35 +36,59 @@ class ProfilePanel(ReadOnlyPanel):
 
 def collect_profile(config_path: Path, access_root: Path, node_id: str, tenant_id: str,
                     node_version: int, cursor: int, *, panel_factory=ProfilePanel,
-                    mutation_lock_path: Path | None = None, priority_access_id: str | None = None) -> dict:
+                    mutation_lock_path: Path | None = None, priority_access_id: str | None = None,
+                    scope: dict | None = None, effective_config: dict | None = None,
+                    identity_receipt: dict | None = None, runtime_view: dict | None = None, stock_session=None) -> dict:
     if (os.name != "posix" or not all(isinstance(v, str) and SAFE_ID.fullmatch(v) for v in (node_id, tenant_id))
             or type(node_version) is not int or not 0 <= node_version <= 2147483647
             or type(cursor) is not int or not 0 <= cursor <= 2147483647
             or priority_access_id is not None and not SAFE_ID.fullmatch(priority_access_id)):
         raise ProfileError("PROFILE_SCOPE_INVALID")
+    if scope is not None:
+        # Optional scoped tooling is not shipped by the standalone Agent installer.
+        # Ordinary profiles retain their existing installed codec dependency only.
+        try:
+            from scoped_auto import parse_scope, public_profile as scoped_public_profile, public_profile_stock
+        except ImportError:
+            raise ProfileError("PROFILE_SCOPED_DEPENDENCY_MISSING") from None
+        scope = parse_scope(scope)
+        if ((scope["node_id"], scope["tenant_id"], scope["node_version"]) != (node_id, tenant_id, node_version)
+                or priority_access_id is not None or (stock_session is None and not isinstance(effective_config, dict))):
+            raise ProfileError("PROFILE_SCOPE_INVALID")
     # The node lock is shared with the existing Builder/access writer. No access
     # command is executed, no fence/state is repaired, and no API call holds it.
     with node_mutation_lock(mutation_lock_path):
         assert_no_pending_node_transaction(config_path.parent / "transactions")
         result = {"cursor": (cursor + 1) % 2147483648, "profile": None}
         if not access_root.exists():
+            if scope is not None:
+                raise ProfileError("PROFILE_SCOPED_FENCE_MISSING")
             return result
         private_directory(access_root)  # Existing directory: validate, never repair.
-        entries = list(islice(access_root.iterdir(), 100001))
+        entries = list(islice(access_root.glob(scope["access_id"] + ".*") if scope is not None else access_root.iterdir(), 100001))
         if len(entries) > 100000:
             raise ProfileError("PROFILE_INVENTORY_LIMIT")
         fences = sorted(p for p in entries if p.name.endswith(".fence"))
         if len(fences) > 4096:
             raise ProfileError("PROFILE_INVENTORY_LIMIT")
         if not fences:
+            if scope is not None:
+                raise ProfileError("PROFILE_SCOPED_FENCE_MISSING")
             return result
         path = next((p for p in fences if p.name == priority_access_id + ".fence"), None) if priority_access_id else None
-        path = path or fences[cursor % len(fences)]
+        if scope is not None:
+            path = access_root / (scope["access_id"] + ".fence")
+            if path not in fences:
+                raise ProfileError("PROFILE_SCOPED_FENCE_MISSING")
+        else:
+            path = path or fences[cursor % len(fences)]
         access_id = path.name.removesuffix(".fence")
         if not SAFE_ID.fullmatch(access_id):
             raise ProfileError("PROFILE_FENCE_INVALID")
         fence = read_json(path)
         if fence.get("schema_version") not in {2, 3}:
+            if scope is not None:
+                raise ProfileError("PROFILE_SCOPED_FENCE_LEGACY")
             return result  # Legacy credentials remain on their existing path.
         version = fence.get("version")
         if (fence.get("access_id") != access_id or fence.get("tenant_id") != tenant_id or fence.get("node_id") != node_id
@@ -98,7 +122,13 @@ def collect_profile(config_path: Path, access_root: Path, node_id: str, tenant_i
             return result
         sub_path = "/panel/api/clients/subLinks/" + quote(state["sub_id"], safe="")
         native = panel.call("GET", sub_path)
-        profiles = placement_public_profiles(config, state["client_uuid"], native)
+        if stock_session is not None:
+            if scope is None or effective_config is not None or runtime_view is not None:
+                raise ProfileError("PROFILE_SCOPE_INVALID")
+            profiles=public_profile_stock(config,stock_session,scope,state,native,fence,identity_receipt)
+        else:
+            profiles = (scoped_public_profile(config, effective_config, scope, state, native, fence, identity_receipt, runtime_view) if scope is not None
+                        else placement_public_profiles(config, state["client_uuid"], native))
         if (panel.call("GET", client_path).get("obj") != client or panel.call("GET", sub_path) != native
                 or panel.call("GET", "/panel/api/inbounds/list") != inbounds
                 or read_json(path) != fence or read_json(state_path) != state or read_json(config_path, private=False) != config):

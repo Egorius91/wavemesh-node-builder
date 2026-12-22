@@ -888,7 +888,7 @@ class NodeAgent:
         except FileNotFoundError:
             pass
 
-    def collect_and_send_observation(self) -> None:
+    def collect_and_send_observation(self, *, one_access_probe=None) -> None:
         config = read_json_file(NODE_CONFIG_PATH, default={})
         if (config.get("node") or {}).get("role") == "exit":
             route_health = run_json_command(["wavemesh", "diagnostics", "--json"], timeout=90)
@@ -897,6 +897,17 @@ class NodeAgent:
             route_health = run_json_command(["wavemesh", "cascade", "health", "--json"], timeout=90)
             auto_health = run_json_command(["wavemesh", "cascade", "auto", "health", "--json"], timeout=90)
         state = build_observation_state(route_health, auto_health)
+        if one_access_probe is not None:
+            # Trusted in-process opt-in adapter only; no env/header/body flag.
+            scoped = one_access_probe(config)
+            if (not isinstance(scoped, dict) or set(scoped) != {"healthy_exits", "total_exits", "node_status"}
+                    or type(scoped["total_exits"]) is not int or scoped["total_exits"] != 2
+                    or type(scoped["healthy_exits"]) is not int or not 0 <= scoped["healthy_exits"] <= 2
+                    or scoped["node_status"] != ("healthy" if scoped["healthy_exits"] == 2 else "unhealthy")):
+                raise AgentError("Scoped Exit observation is not verified")
+            if state.get("node_status") != "healthy":
+                scoped["node_status"] = state["node_status"]
+            state.update(scoped)
         if (self.config.auth_mode == "mtls" and self.mtls_runtime is not None
                 and self.last_mtls_status.get("state") == "SHADOW_ACTIVE"):
             prepared = negative_prepared_route_state(config)
@@ -984,7 +995,7 @@ class NodeAgent:
             pending["state"].get("total_exits"),
         )
 
-    def build_heartbeat_payload(self) -> dict[str, Any]:
+    def build_heartbeat_payload(self, *, scoped_executor=None) -> dict[str, Any]:
         state = self.last_health_state
         node_status = str(state.get("node_status", "unknown"))
         status = "active" if node_status == "healthy" else "degraded"
@@ -995,6 +1006,15 @@ class NodeAgent:
             self.config.command_mode == "access"
             and self.last_mtls_status.get("state") == "SHADOW_ACTIVE"
         )
+        installed_runtime = command_ready
+        if scoped_executor is not None:
+            # Explicit trusted local invocation only; never from an environment,
+            # command payload or ordinary Agent heartbeat.
+            from one_access import OneAccessExecutor
+            if not isinstance(scoped_executor, OneAccessExecutor):
+                raise AgentError("Scoped heartbeat context is unavailable")
+            scoped_executor.confirm_heartbeat_scope(self, config)
+            installed_runtime = True
         capabilities = {
             "mode": "access_lifecycle" if self.config.command_mode == "access" else "observe_only",
             "auth_mode": self.config.auth_mode,
@@ -1002,8 +1022,8 @@ class NodeAgent:
             "command_execution": command_ready,
             "access_lifecycle": command_ready,
             "access_entitlements_v2": command_ready,
-            "access_placements_v2": command_ready and self.placement_runtime_ready(),
-            "access_quota_v3": command_ready and self.placement_runtime_ready(3),
+            "access_placements_v2": installed_runtime and self.placement_runtime_ready(),
+            "access_quota_v3": installed_runtime and self.placement_runtime_ready(3),
             "access_replacement_prepare_v1": command_ready,
             "node_role": node_role,
             "cascade_routes_total": len(state.get("routes") or []),

@@ -180,7 +180,7 @@ def validate_content(content, domain, forbidden, expected_profiles=None):
     return {"profiles": len(profiles)}
 
 
-def placement_public_profiles(config, client_uuid, response):
+def placement_public_profiles(config, client_uuid, response, *, selected_route_id=None, public_name=None):
     """Validate a complete native profile set for a managed placement.
 
     This is a configuration/identity projection, not proof of executing TLS,
@@ -302,6 +302,12 @@ def placement_public_profiles(config, client_uuid, response):
                 urlencode(sorted(params.items())), ""))
         if set(by_path) != {r[3] for r in routes}:
             refuse()
+        if selected_route_id is not None:
+            selected = [r for r in routes if r[2] == selected_route_id]
+            if (len(selected) != 1 or not isinstance(public_name, str) or not 1 <= len(public_name) <= 64
+                    or any(ord(c) < 32 or ord(c) == 127 for c in public_name)):
+                refuse()
+            return [by_path[selected[0][3]] + "#" + quote(public_name, safe="")]
         return [by_path[path] + "#" + quote(name, safe="") for _, name, _, path in sorted(routes)]
     except (ValueError, TypeError, AttributeError, UnicodeError):
         refuse()
