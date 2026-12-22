@@ -172,5 +172,31 @@ class NativeProfileCollection(unittest.TestCase):
         self.assertIsNone(self.collect()["profile"]); self.assertFalse(self.access.exists()); self.assertEqual(self.calls, [])
 
 
+
+class InstalledOptionalScopeTests(unittest.TestCase):
+    def test_ordinary_profiles_load_without_new_optional_scoped_library(self):
+        import builtins
+        import importlib.util
+        import placement_profiles
+        from unittest import mock
+        from contextlib import nullcontext
+        original_import = builtins.__import__
+        def installed_import(name, *args, **kwargs):
+            if name == "scoped_auto":
+                raise ModuleNotFoundError("installed old CLI has no scoped_auto")
+            return original_import(name, *args, **kwargs)
+        spec = importlib.util.spec_from_file_location("installed_profile_regression", placement_profiles.__file__)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch("builtins.__import__", side_effect=installed_import):
+            spec.loader.exec_module(module)
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(module, "os", SimpleNamespace(name="posix")), \
+                    mock.patch.object(module, "node_mutation_lock", return_value=nullcontext()), \
+                    mock.patch.object(module, "assert_no_pending_node_transaction"):
+                root = Path(directory)
+                self.assertEqual(module.collect_profile(root / "config", root / "absent", "entry_aaaa", "tenant_aaaa", 1, 0),
+                    {"cursor": 1, "profile": None})
+                with self.assertRaisesRegex(module.ProfileError, "PROFILE_SCOPED_DEPENDENCY_MISSING"):
+                    module.collect_profile(root / "config", root / "absent", "entry_aaaa", "tenant_aaaa", 1, 0, scope={})
+
 if __name__ == "__main__":
     unittest.main()
