@@ -21,15 +21,45 @@ def status(**changes):
 
 class PlacementQuiescenceTests(unittest.TestCase):
     def test_fixed_service_restart_must_complete_with_a_fresh_valid_invocation(self):
-        for empty in ('0',''):
-            with self.subTest(job=empty), mock.patch.object(runtime.os,'name','posix'), mock.patch.object(runtime.subprocess,'run',side_effect=[
-                    status(Job=empty),SimpleNamespace(returncode=0,stdout=''),status(Job=empty,InvocationID='b'*32,MainPID='456')]) as run, \
-                    mock.patch.object(runtime,'PanelClient',return_value=SimpleNamespace(call=mock.Mock(return_value={'success':True,'obj':[]}))):
-                runtime.quiesce_placement_panel({})
-            self.assertEqual(run.call_count,3)
-            self.assertEqual(run.call_args_list[1].args[0],['/usr/bin/systemctl','restart','--job-mode=fail','x-ui.service'])
-            self.assertEqual(run.call_args_list[1].kwargs['timeout'],45)
-            self.assertEqual(run.call_args_list[1].kwargs['env'],{'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+        for empty in ('0', ''):
+            with self.subTest(job=empty):
+                after = status(Job=empty, InvocationID='b' * 32, MainPID='456')
+                panel = mock.Mock()
+                effects = [status(Job=empty), SimpleNamespace(returncode=0, stdout=''), after, after]
+                with mock.patch.object(runtime.os, 'name', 'posix'), \
+                        mock.patch.object(runtime.subprocess, 'run', side_effect=effects) as run, \
+                        mock.patch.object(runtime, 'PanelClient', return_value=panel):
+                    def ready(*args):
+                        self.assertEqual(run.call_count, 3)
+                        return {'success': True, 'obj': []}
+
+                    panel.call.side_effect = ready
+                    runtime.quiesce_placement_panel({})
+                self.assertEqual(run.call_count, 4)
+                show, restart, fresh, final = run.call_args_list
+                self.assertEqual(show.args[0][:3], ['/usr/bin/systemctl', 'show', 'x-ui.service'])
+                self.assertEqual(restart.args[0], ['/usr/bin/systemctl', 'restart', '--job-mode=fail', 'x-ui.service'])
+                self.assertEqual(restart.kwargs['timeout'], 45)
+                self.assertEqual(restart.kwargs['env'], {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+                self.assertEqual(fresh.args, show.args)
+                self.assertEqual(final.args, show.args)
+                panel.call.assert_called_once_with('GET', '/panel/api/clients/list')
+
+    def test_ready_panel_must_still_belong_to_the_restarted_process(self):
+        for changed in (dict(InvocationID='c' * 32), dict(MainPID='789')):
+            with self.subTest(changed=changed):
+                identity = dict(InvocationID='b' * 32, MainPID='456')
+                effects = [status(), SimpleNamespace(returncode=0, stdout=''),
+                           status(**identity), status(**(identity | changed))]
+                panel = mock.Mock()
+                panel.call.return_value = {'success': True, 'obj': []}
+                with mock.patch.object(runtime.os, 'name', 'posix'), \
+                        mock.patch.object(runtime.subprocess, 'run', side_effect=effects) as run, \
+                        mock.patch.object(runtime, 'PanelClient', return_value=panel):
+                    with self.assertRaisesRegex(runtime.ProvisionError, 'changed during readiness'):
+                        runtime.quiesce_placement_panel({})
+                self.assertEqual(run.call_count, 4)
+                panel.call.assert_called_once_with('GET', '/panel/api/clients/list')
 
     def test_unsupported_unit_pending_jobs_and_stored_descriptors_stop_before_restart(self):
         for damage in [dict(Id='other.service'),dict(KillMode='process'),dict(SendSIGKILL='no'),dict(NeedDaemonReload='yes'),
