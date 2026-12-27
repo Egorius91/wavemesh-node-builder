@@ -826,7 +826,7 @@ def provision(request_value: dict[str, Any], config: dict[str, Any], state_root:
     email = str(state["panel_email"])
     existing = get_client(panel, email)
     if request_value.get("schema_version") == 3:
-        prepare_quota_identity(request_value, state, existing, panel, state_root)
+        prepare_quota_identity(request_value, state, existing, panel, state_root, config=config)
     if _SYNC in config and existing is not None:
         raise ProvisionError("Sync create requires absence")
     if existing is None:
@@ -928,7 +928,7 @@ def update_entitlements(
         config[_SYNC].check_targets(existing, False)
 
     if request_value.get("schema_version") == 3:
-        prepare_quota_identity(request_value, state, existing, panel, state_root)
+        prepare_quota_identity(request_value, state, existing, panel, state_root, config=config)
 
     reconcile_entitlements(panel, existing, state, inbound_ids, enabled=enabled,
                            expires_at_ms=expires_at_ms, device_limit=device_limit, quota_bytes=quota_bytes)
@@ -1356,7 +1356,7 @@ def assert_no_quota_reset(record: dict[str, Any]) -> None:
 
 
 def prepare_quota_identity(value: dict[str, Any], state: dict[str, Any], record: dict[str, Any] | None,
-                           panel: PanelClient, state_root: Path) -> None:
+                           panel: PanelClient, state_root: Path, *, config: dict[str, Any]) -> None:
     budget = validate_traffic_budget(value.get("traffic_budget"))
     if budget is None:
         return
