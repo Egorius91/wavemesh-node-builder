@@ -185,7 +185,14 @@ class RenameLedger:
 
 
 class StockPanel(ScopeProbePanel):
-    def fixed(self, method, suffix, values=None):
+    def fixed(self, method, suffix, values=None, *, scoped_deadline=None):
+        if scoped_deadline is not None:
+            from scoped_io import AbsoluteHttpBackend
+            from scoped_deadline import DeadlineStop
+            if not isinstance(self.scoped_backend,AbsoluteHttpBackend):
+                scoped_deadline.mark_unknown()
+                raise DeadlineStop("DEADLINE_ABSOLUTE_PROBE_BACKEND_REQUIRED")
+            self.scoped_backend.require_bound(self.base,scoped_deadline,"loopback-panel")
         allowed = {("GET", "/server/status"), ("POST", "/server/stopXrayService"),
                    ("POST", "/server/restartXrayService"), ("POST", "/xray/update"),
                    ("POST", "/xray/balancerStatus")}
@@ -197,37 +204,75 @@ class StockPanel(ScopeProbePanel):
         class NoRedirect(request.HTTPRedirectHandler):
             def redirect_request(self,*_a,**_k): return None
         try:
-            with request.build_opener(NoRedirect).open(req, timeout=20) as response:
+            timing = {} if scoped_deadline is None else {"scoped_deadline":scoped_deadline,
+                "base_url":self.base,"role":"loopback-panel"}
+            opener = request.build_opener(NoRedirect).open if scoped_deadline is None else self.scoped_backend.open
+            with opener(req,timeout=20,**timing) as response:
                 raw=response.read(LIMIT+1)
+            if scoped_deadline is not None: need(response.status==200,"COLD_PANEL_STATUS")
             need(len(raw)<=LIMIT,"COLD_PANEL_LIMIT")
             value=json.loads(raw,object_pairs_hook=unique_object,parse_constant=lambda _v: (_ for _ in ()).throw(ValueError()))
             need(isinstance(value,dict) and value.get("success") is True,"COLD_PANEL_REJECTED")
+            if scoped_deadline is not None: response.confirm()
             return value.get("obj")
-        except Exception:
+        except BaseException as failure:
+            if scoped_deadline is not None:
+                scoped_deadline.mark_unknown()
+                from scoped_deadline import DeadlineStop
+                raise DeadlineStop("DEADLINE_COLD_PANEL_UNKNOWN_NO_REPLAY") from None
+            if not isinstance(failure,Exception): raise
             raise ValueError("COLD_PANEL_UNKNOWN") from None
-    def status(self):
-        obj=self.fixed("GET","/server/status")
-        need(isinstance(obj,dict) and isinstance(obj.get("xray"),dict),"COLD_PANEL_STATUS")
-        row=obj["xray"]
-        need(row.get("state") in {"running","stop","error"} and isinstance(row.get("errorMsg"),str),"COLD_PANEL_STATUS")
-        need(row["errorMsg"]=="" and row["state"]!="error","COLD_PANEL_NOT_CURRENT")
-        if row["state"]=="stop":raise ColdNotReady("COLD_PANEL_CACHED_STOP")
-        need(isinstance(row.get("version"),str) and row["version"],"COLD_PANEL_VERSION")
-        return row["version"]  # never error text, cached status is not PID proof
-    def balance(self, tag, selectors):
-        obj=self.fixed("POST","/xray/balancerStatus",{"tags":tag})
-        need(isinstance(obj,dict) and set(obj)=={tag} and isinstance(obj[tag],dict),"COLD_BALANCER_STATUS")
-        row=obj[tag]
-        need(row.get("tag")==tag and type(row.get("running")) is bool and row.get("override","")==""
-             and (row.get("selected") is None or isinstance(row.get("selected"),list)),"COLD_BALANCER_SELECTION")
-        if row["running"] is False or not row.get("selected"):raise ColdNotReady("COLD_BALANCER_NOT_READY")
-        need(len(row["selected"])==len(set(row["selected"])) and set(row["selected"]).issubset(selectors),"COLD_BALANCER_SELECTION")
-        return True
+    def status(self, *, scoped_deadline=None):
+        try:
+            obj=self.fixed("GET","/server/status",**({} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}))
+            need(isinstance(obj,dict) and isinstance(obj.get("xray"),dict),"COLD_PANEL_STATUS")
+            row=obj["xray"]
+            need(row.get("state") in {"running","stop","error"} and isinstance(row.get("errorMsg"),str),"COLD_PANEL_STATUS")
+            need(row["errorMsg"]=="" and row["state"]!="error","COLD_PANEL_NOT_CURRENT")
+            if row["state"]=="stop":raise ColdNotReady("COLD_PANEL_CACHED_STOP")
+            need(isinstance(row.get("version"),str) and row["version"],"COLD_PANEL_VERSION")
+            if scoped_deadline is not None: scoped_deadline.check()
+            return row["version"]  # never error text, cached status is not PID proof
+        except ColdNotReady:
+            if scoped_deadline is not None: scoped_deadline.check()
+            raise
+        except BaseException:
+            if scoped_deadline is None: raise
+            scoped_deadline.mark_unknown()
+            from scoped_deadline import DeadlineStop
+            raise DeadlineStop("DEADLINE_PROBE_UNKNOWN_NO_REPLAY") from None
+
+    def balance(self, tag, selectors, *, scoped_deadline=None):
+        try:
+            obj=self.fixed("POST","/xray/balancerStatus",{"tags":tag},**({} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}))
+            need(isinstance(obj,dict) and set(obj)=={tag} and isinstance(obj[tag],dict),"COLD_BALANCER_STATUS")
+            row=obj[tag]
+            need(row.get("tag")==tag and type(row.get("running")) is bool and "override" in row and type(row["override"]) is str and row["override"]==""
+                 and (row.get("selected") is None or isinstance(row.get("selected"),list)),"COLD_BALANCER_SELECTION")
+            if row["running"] is False or not row.get("selected"):raise ColdNotReady("COLD_BALANCER_NOT_READY")
+            need(len(row["selected"])==len(set(row["selected"])) and set(row["selected"]).issubset(selectors),"COLD_BALANCER_SELECTION")
+            if scoped_deadline is not None: scoped_deadline.check()
+            return True
+        except ColdNotReady:
+            if scoped_deadline is not None: scoped_deadline.check()
+            raise
+        except BaseException:
+            if scoped_deadline is None: raise
+            scoped_deadline.mark_unknown()
+            from scoped_deadline import DeadlineStop
+            raise DeadlineStop("DEADLINE_PROBE_UNKNOWN_NO_REPLAY") from None
 
 
 class StockColdSession:
     """Retained local observation context for ONE controlled stock start."""
-    def __init__(self, scope, window_path, journal_root):
+    def __init__(self, scope, window_path, journal_root, *, scoped_deadline=None):
+        if scoped_deadline is not None:
+            from scoped_deadline import ScopedDeadline, DeadlineStop
+            if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+            scoped_deadline.check()
+            scoped_deadline.assert_scope(scope)
+            scoped_deadline.mark_unknown()
+            raise DeadlineStop("DEADLINE_COLD_CUSTODY_REQUIRED")
         need(sys.platform.startswith("linux") and os.geteuid()==0,"COLD_NATIVE_OPERATOR_REQUIRED")
         self.scope=parse_scope(scope)
         self.window=validate_window(read_json(Path(window_path)),self.scope)
@@ -247,6 +292,29 @@ class StockColdSession:
         self._directory_key=None;self.expected=None;self.wd=None;self.ledger=RenameLedger(self.config.name)
         self.started=time.monotonic();self.native_verified=False;self.closed=False
         self.native_route_verified=False;self.native_balancer_verified=False
+        self._inventory_probe_history=()
+        self._inventory_active_probe=None
+        self._inventory_parent_budget=None
+        self._close_attempts={}
+
+    def begin_inventory_probe(self, *, scoped_deadline, after_result=None):
+        # Pure ownership association. Existing current/native scoped guards are
+        # still required by the work; this method grants no native authority.
+        from inventory_probe_owner import InventoryProbeWork
+        return InventoryProbeWork.begin(self,scoped_deadline,after_result)
+
+    def prepare_inventory_reader(self, parent_budget, *, startup_timeout=5):
+        from inventory_reader import prepare_inventory_reader
+        return prepare_inventory_reader(self,parent_budget,startup_timeout=startup_timeout)
+
+    def _native_observer_access(self):
+        reader=getattr(self,"_inventory_reader",None)
+        if reader is None:return
+        from inventory_reader import PreparedInventoryReader
+        from scoped_deadline import DeadlineStop
+        if type(reader) is not PreparedInventoryReader:
+            raise DeadlineStop("INVENTORY_NATIVE_OBSERVER_OWNER_UNKNOWN")
+        reader.native_access()
     def intent(self,phase):
         self.phase=phase
         record={"schema":SCHEMA,"scope_sha256":digest(self.scope),"window_sha256":window_pin(self.window),
@@ -255,12 +323,23 @@ class StockColdSession:
             record["first_failure"]=self.first_failure
         write_json(self.journal,record)
     def _time(self):
+        self._native_observer_access()
+        need(not getattr(self,"_retired_for_runtime",False),"COLD_CUSTODY_RETAINED")
+        validate_window(self.window,self.scope)
+        # A retained observer cannot become a new owner's proof after fork or
+        # handoff. Cleanup remains independent; only positive proof is gated.
+        try:owner,_raw=birth(os.getpid())
+        except Exception:
+            need(False,"COLD_WINDOW_OWNER")
+        need(owner==self.window["owner_birth"],"COLD_WINDOW_OWNER")
         validate_window(self.window,self.scope)
     def _panel(self):
+        self._native_observer_access()
         row=self.window["panel_birth"]
         process(row["pid"],row,self.window["panel_binary_sha256"])
         need(not select.select([self.panel_fd],[],[],0)[0],"COLD_PANEL_EXITED")
     def _path(self):
+        self._native_observer_access()
         for path in (self.config,*self.config.parents):
             need(not path.is_symlink(),"COLD_PATH_SYMLINK")
         d=self.directory.stat()
@@ -269,6 +348,7 @@ class StockColdSession:
         need(self._directory_key is None or self._directory_key==key,"COLD_DIRECTORY_CHANGED")
         self._directory_key=key
     def _file(self):
+        self._native_observer_access()
         self._path()
         fd=os.open(self.config,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
         try:
@@ -290,6 +370,7 @@ class StockColdSession:
             return value,hashlib.sha256(raw).hexdigest(),fields(first)
         finally:os.close(fd)
     def drain(self):
+        self._native_observer_access()
         self._time();self._path();self._panel()
         while True:
             try: raw=os.read(self.fd,65536)
@@ -304,6 +385,7 @@ class StockColdSession:
                 name=raw[offset:offset+length].rstrip(bytes([0])).decode();offset+=length
                 self.ledger.accept(mask,cookie,name)
     def arm(self):
+        self._native_observer_access()
         need(not self.journal.exists(),"COLD_RECONCILIATION_REQUIRED")
         self._path()
         row=self.window["panel_birth"]
@@ -325,10 +407,12 @@ class StockColdSession:
         self.drain();need(not self.ledger.events,"COLD_BASELINE_CHANGED")
         self.intent("ARMED")
     def check_stopped(self):
+        self._native_observer_access()
         self.drain()
         need(self.old_core_fd is not None and select.select([self.old_core_fd],[],[],0)[0]
              and not self._matching_children(),"COLD_CORE_STILL_RUNNING")
     def _matching_children(self):
+        self._native_observer_access()
         panel=self.window["panel_birth"]["pid"]
         def children():
             task=Path(f"/proc/{panel}/task")
@@ -352,6 +436,7 @@ class StockColdSession:
         need(before==children(),"COLD_CHILD_RACE")
         return found
     def loaded(self):
+        self._native_observer_access()
         self.drain()
         need(self.ledger.renames==1,"COLD_EXPECTED_RENAME_MISSING")
         current=self._file()
@@ -364,7 +449,16 @@ class StockColdSession:
         self.drain();need(self._file()==current,"COLD_LOAD_DRIFT")
         self.intent("LOADED_OBSERVED")
         return current[0]
-    def current(self):
+    def retire_for_runtime(self):
+        # Pure invalidation, not cleanup, native completion or custody release.
+        self._retired_for_runtime=True
+
+    def current(self, *, scoped_deadline=None):
+        need(not getattr(self,"_retired_for_runtime",False),"COLD_CUSTODY_RETAINED")
+        if scoped_deadline is not None:
+            from inventory_current import scoped_current
+            return scoped_current(self,scoped_deadline)
+        self._native_observer_access()
         need(not self.closed and self.phase in {"LOADED_OBSERVED","NATIVE_VERIFIED","HELD_VERIFIED"} and self.expected is not None,"COLD_NOT_VERIFIED")
         self.drain();need(not select.select([self.core_fd],[],[],0)[0],"COLD_CORE_EXITED")
         process(self.core_birth["pid"],self.core_birth,self.window["core_binary_sha256"],
@@ -373,6 +467,7 @@ class StockColdSession:
         self._time()
         return self.expected[0]
     def _facts(self,command_binding,identity_sha256,phase):
+        self._native_observer_access()
         self.current();need(self.native_verified,"COLD_NATIVE_UNVERIFIED")
         need(digest(command_binding)==self.window["command_binding_sha256"]
              and hasattr(self,"_expected_identity_sha") and identity_sha256==self._expected_identity_sha,
@@ -390,6 +485,7 @@ class StockColdSession:
             "phase":phase}
 
     def checkpoint(self,command_binding,identity_sha256):
+        self._native_observer_access()
         receipt=self._facts(command_binding,identity_sha256,"HELD_VERIFIED")
         journal={"schema":SCHEMA,"scope_sha256":digest(self.scope),"window_sha256":window_pin(self.window),
             "window_manifest_sha256":digest(self.window),"phase":"HELD_VERIFIED","facts_sha256":digest(receipt)}
@@ -402,6 +498,7 @@ class StockColdSession:
         return receipt
 
     def finish(self,command_binding,identity_sha256):
+        self._native_observer_access()
         receipt=self._facts(command_binding,identity_sha256,"CLOSED_VERIFIED")
         self.close()
         self._time()
@@ -413,7 +510,12 @@ class StockColdSession:
         write_json(self.root/"receipt.json",receipt)
         self.phase="CLOSED_VERIFIED"
         return receipt
-    def wait_native(self, read, seconds=60):
+    def wait_native(self, read, seconds=60, *, scoped_deadline=None):
+        if scoped_deadline is not None:
+            scoped_deadline.check()
+            scoped_deadline.mark_unknown()
+            from scoped_deadline import DeadlineStop
+            raise DeadlineStop("DEADLINE_COLD_CURRENT_REQUIRED")
         # Same held child handle, no new start/save or transport retry. Only a
         # definite native not-ready answer permits another read within budget.
         deadline=min(time.monotonic()+seconds,self.started+3600)
@@ -426,15 +528,26 @@ class StockColdSession:
                     raise ValueError("COLD_CORE_EXITED")
 
     def close(self):
+        self._native_observer_access()
         self.closed=True
-        errors=[]
+        attempts=getattr(self,"_close_attempts",None)
+        if attempts is None:
+            attempts={};self._close_attempts=attempts
         for name in ("fd","core_fd","old_core_fd","panel_fd"):
             fd=getattr(self,name,None)
             if fd is not None:
-                try:os.close(fd)
-                except OSError:errors.append(name)
+                # Record the original resource BEFORE dispatch; an interrupted
+                # close may already have released/reused that integer. Never
+                # issue another close by the old number on an uncertain result.
+                if name in attempts:
+                    attempts[name]["state"]="UNKNOWN"
+                    continue
+                record={"fd":fd,"state":"UNKNOWN"};attempts[name]=record
                 setattr(self,name,None)
-        need(not errors,"COLD_CLOSE_UNKNOWN")
+                try:os.close(fd)
+                except OSError:pass
+                else:record["state"]="CLOSED"
+        need(all(record["state"]=="CLOSED" for record in attempts.values()),"COLD_CLOSE_UNKNOWN")
 
 
 def read_closed_receipt(root):
@@ -471,7 +584,13 @@ def read_held_receipt(session):
     return receipt
 
 
-def finish_held(session,command_binding,identity_sha256,after_verified=None):
+def finish_held(session,command_binding,identity_sha256,after_verified=None, *, scoped_deadline=None):
+    if scoped_deadline is not None:
+        scoped_deadline.check()
+        scoped_deadline.mark_unknown()
+        from scoped_deadline import DeadlineStop
+        raise DeadlineStop("DEADLINE_COLD_FINALIZATION_REQUIRED")
+    session._native_observer_access()
     """Publish late profiles while the SAME A observer is alive, then close.
 
     No node/command/protective-action lock is held while waiting for B or
@@ -494,7 +613,7 @@ def finish_held(session,command_binding,identity_sha256,after_verified=None):
 
 
 def run_once(session, config, template, exact_outbound_test_url, command_binding, identity_receipt,
-             state, fence, *, panel_factory=StockPanel, after_verified=None, hold=False):
+             state, fence, *, panel_factory=StockPanel, after_verified=None, hold=False, scoped_deadline=None):
     """No hot-update: stop must be kernel-proven before the single save call.
 
     This is a future-window caller. Existing rights and automatic panel
@@ -502,6 +621,12 @@ def run_once(session, config, template, exact_outbound_test_url, command_binding
     Caller remains responsible for protecting A and every other client's
     identities/inbounds/routes in the fully generated expected cold config.
     """
+    if scoped_deadline is not None:
+        scoped_deadline.check()
+        scoped_deadline.mark_unknown()
+        from scoped_deadline import DeadlineStop
+        raise DeadlineStop("DEADLINE_COLD_OWNER_CHAIN_REQUIRED")
+    session._native_observer_access()
     need(isinstance(session,StockColdSession),"COLD_SESSION_REQUIRED")
     need(isinstance(exact_outbound_test_url,str) and exact_outbound_test_url,"COLD_EXISTING_TEST_URL_REQUIRED")
     need((session.window["purpose"]=="inventory")==(identity_receipt is None)

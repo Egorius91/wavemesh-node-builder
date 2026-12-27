@@ -38,7 +38,14 @@ def collect_profile(config_path: Path, access_root: Path, node_id: str, tenant_i
                     node_version: int, cursor: int, *, panel_factory=ProfilePanel,
                     mutation_lock_path: Path | None = None, priority_access_id: str | None = None,
                     scope: dict | None = None, effective_config: dict | None = None,
-                    identity_receipt: dict | None = None, runtime_view: dict | None = None, stock_session=None) -> dict:
+                    identity_receipt: dict | None = None, runtime_view: dict | None = None, stock_session=None, scoped_deadline=None) -> dict:
+    if scoped_deadline is not None:
+        from scoped_deadline import ScopedDeadline, DeadlineStop
+        if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+        scoped_deadline.check()
+        if scope is not None: scoped_deadline.assert_scope(scope)
+        scoped_deadline.mark_unknown()
+        raise DeadlineStop("DEADLINE_PROFILE_LOCK_FILES_REQUIRED")
     if (os.name != "posix" or not all(isinstance(v, str) and SAFE_ID.fullmatch(v) for v in (node_id, tenant_id))
             or type(node_version) is not int or not 0 <= node_version <= 2147483647
             or type(cursor) is not int or not 0 <= cursor <= 2147483647

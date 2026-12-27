@@ -1,11 +1,8 @@
 """Focused source checks. Native durability/effective collection remains Linux."""
 from copy import deepcopy
-from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
-import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest import mock
 from urllib.parse import urlencode
@@ -17,7 +14,6 @@ import xray_template as xray
 import prepared_channels as channels
 import one_access
 import one_access_probes as probes
-from node_mtls_runtime import NodeMtlsRuntime
 from runtime_state import outbound_payload
 
 UUID = "11111111-2222-4333-8444-555555555555"
@@ -147,39 +143,29 @@ class ScopedSourceTests(unittest.TestCase):
         self.assertEqual(calls, [("wm-route-de", "client_target")])
 
     def test_executor_unknown_does_not_retry_or_use_ordinary_queue(self):
-        old, cfg, source, actual, scope, state, fence, receipt = prepared()
-        transport = object.__new__(NodeMtlsRuntime)
-        transport.config = SimpleNamespace(node_id=scope["node_id"], tenant_id=scope["tenant_id"])
-        transport.status = lambda: SimpleNamespace(capability=lambda: {"state": "SHADOW_ACTIVE"})
-        transport.api_json = mock.Mock(side_effect=RuntimeError("synthetic loss"))
-        agent = SimpleNamespace(mtls_runtime=transport, config=SimpleNamespace(auth_mode="mtls", command_mode="disabled",
-            node_id=scope["node_id"], tenant_id=scope["tenant_id"], observed_version=scope["node_version"]))
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            data = {}
-            def read(path, **kw): return deepcopy(data[path]) if path in data else cfg
-            def write(path, value): data[path] = deepcopy(value); path.touch()
-            with mock.patch.object(one_access, "private_directory"), mock.patch.object(one_access, "node_mutation_lock", return_value=nullcontext()), \
-                    mock.patch.object(one_access, "read_json", side_effect=read), mock.patch.object(one_access, "write_json", side_effect=write):
-                executor = one_access.OneAccessExecutor(agent, scope, root)
-                with self.assertRaises(RuntimeError): executor.cycle()
-                with self.assertRaisesRegex(RuntimeError, "RECONCILIATION_REQUIRED"): executor.cycle()
-            self.assertEqual(transport.api_json.call_count, 1)
-            self.assertEqual(transport.api_json.call_args.args[1], "internal/v1/nodes/node_fixture/one-access/commands/next")
-            self.assertEqual(data[root / "execution.json"]["phase"], "LEASE_UNKNOWN")
+        from one_access_device import OwnerHookFixture
+        f = OwnerHookFixture(self, "A_DENY")
+        f.loss = "initial-lease"
+        with self.assertRaisesRegex(RuntimeError, "^unit lost lease$"):
+            f.executor.cycle()
+        with self.assertRaisesRegex(RuntimeError, "^DEADLINE_UNKNOWN_NO_REPLAY$"):
+            f.executor.cycle()
+        self.assertEqual([call.args[1] for call in f.transport.api_json.call_args_list], [
+            "internal/v1/nodes/node_fixture/one-access/readiness",
+            "internal/v1/nodes/node_fixture/one-access/commands/initial-check",
+            "internal/v1/nodes/node_fixture/one-access/commands/initial-lease"])
+        self.assertEqual(f.data[f.journal / "execution.json"]["phase"], "LEASE_UNKNOWN")
+        f.agent.execute_access_runtime.assert_not_called()
 
     def test_scoped_profile_blocks_after_unknown_before_collection(self):
-        _, _, scope = fixture()
-        transport = object.__new__(NodeMtlsRuntime)
-        transport.config = SimpleNamespace(node_id=scope["node_id"], tenant_id=scope["tenant_id"])
-        agent = SimpleNamespace(mtls_runtime=transport, config=SimpleNamespace(auth_mode="mtls", command_mode="disabled",
-            node_id=scope["node_id"], tenant_id=scope["tenant_id"], observed_version=scope["node_version"]))
-        executor = one_access.OneAccessExecutor(agent, scope, Path("/synthetic/private"))
-        saved = {"scope_sha256": one_access.digest(scope), "phase": "RESULT_UNKNOWN", "commands": [{"command_id": "command_fixture"}]}
-        with mock.patch.object(one_access, "read_json", return_value=saved), mock.patch.object(one_access, "collect_profile") as collect:
+        from one_access_device import OwnerHookFixture
+        f = OwnerHookFixture(self)
+        f.data[f.journal / "execution.json"].update(phase="RESULT_UNKNOWN", commands=[{"command_id":"command_fixture"}])
+        with mock.patch.object(one_access, "collect_profile") as collect:
             with self.assertRaisesRegex(RuntimeError, "RECONCILIATION_REQUIRED"):
-                executor.profile(Path("/synthetic/config"), {}, {}, {"command_id": "command_fixture"})
+                f.executor.profile(Path("/synthetic/config"), {}, {}, {"command_id": "command_fixture"})
             collect.assert_not_called()
+        self.assertEqual(tuple(f.transport.api_json.call_args_list), f.initial_calls)
 
     def test_scope_config_pin_independent_of_future_uuid_and_foreign_view_refused(self):
         old, cfg, source, actual, scope, state, fence, receipt = prepared()
@@ -193,36 +179,43 @@ class ScopedSourceTests(unittest.TestCase):
             scoped.verify_inventory(cfg, actual, scope, wrong_view)
 
     def test_scoped_executor_uses_existing_envelope_and_leaves_result_unknown(self):
-        _, cfg, _, _, scope, _, _, _ = prepared()
-        payload = {"access_id": scope["access_id"], "placement_id": "placement_fixture", "generation": 1,
-            "entitlement_revision": 3, "plan_hash": "a" * 64, "command_id": "command_fixture", "desired_version": 2,
-            "enabled": False, "expires_at": "2030-01-01T00:00:00Z", "device_limit": 0, "quota_bytes": "0"}
-        command = {"schema_version": 2, "target_node_id": scope["node_id"], "tenant_id": scope["tenant_id"],
-            "command_id": "command_fixture", "type": "access.update_entitlements", "attempt": 1,
-            "expected_version": 1, "payload": payload}
-        transport = object.__new__(NodeMtlsRuntime)
-        transport.config = SimpleNamespace(node_id=scope["node_id"], tenant_id=scope["tenant_id"])
-        transport.status = lambda: SimpleNamespace(capability=lambda: {"state": "SHADOW_ACTIVE"})
-        transport.api_json = mock.Mock(side_effect=[command, {}, {}, RuntimeError("lost result")])
-        agent = SimpleNamespace(mtls_runtime=transport, config=SimpleNamespace(auth_mode="mtls", command_mode="disabled",
-            node_id=scope["node_id"], tenant_id=scope["tenant_id"], observed_version=scope["node_version"]),
-            placement_runtime_ready=lambda _: True, execute_access_runtime=mock.Mock(return_value={"native": "material"}))
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d); data = {}
-            def read(path, **kw): return deepcopy(data[path]) if path in data else cfg
-            def write(path, value): data[path] = deepcopy(value); path.touch()
-            with mock.patch.object(one_access, "private_directory"), mock.patch.object(one_access, "node_mutation_lock", return_value=nullcontext()), \
-                    mock.patch.object(one_access, "read_json", side_effect=read), mock.patch.object(one_access, "write_json", side_effect=write):
-                executor = one_access.OneAccessExecutor(agent, scope, root)
-                with self.assertRaises(RuntimeError): executor.cycle()
-                with self.assertRaisesRegex(RuntimeError, "RECONCILIATION_REQUIRED"): executor.cycle()
-            paths = [call.args[1] for call in transport.api_json.call_args_list]
-            self.assertEqual(paths, ["internal/v1/nodes/node_fixture/one-access/commands/next",
-                "internal/v1/nodes/node_fixture/one-access/commands/command_fixture/started",
-                "internal/v1/nodes/node_fixture/accesses/access_fixture/placements/placement_fixture/materialize",
-                "internal/v1/nodes/node_fixture/one-access/commands/command_fixture/result"])
-            self.assertEqual(agent.execute_access_runtime.call_count, 1)
-            self.assertEqual(data[root / "execution.json"]["phase"], "RESULT_UNKNOWN")
+        from one_access_device import OwnerHookFixture
+        f = OwnerHookFixture(self, "A_DENY")
+        f.loss = "result"
+        with self.assertRaisesRegex(RuntimeError, "^unit lost result$"):
+            f.executor.cycle()
+        with self.assertRaisesRegex(RuntimeError, "^DEADLINE_COMMAND_LEASE_LOST_NO_REPLAY$"):
+            f.executor.cycle()
+        node = "internal/v1/nodes/node_fixture/"
+        self.assertEqual([call.args[1] for call in f.transport.api_json.call_args_list], [
+            node + "one-access/readiness",
+            node + "one-access/commands/initial-check",
+            node + "one-access/commands/initial-lease",
+            node + "one-access/commands/command_preparation/started",
+            node + "accesses/access_fixture/placements/legacy:access_fixture/materialize",
+            node + "one-access/commands/command_preparation/result"])
+        f.agent.execute_access_runtime.assert_called_once()
+        journal = f.data[f.journal / "execution.json"]
+        self.assertEqual(journal["phase"], "RESULT_UNKNOWN")
+        self.assertEqual(journal["commands"], [{"command_id":"command_preparation", "attempt":1,
+            "payload_sha256":one_access.digest(f.agent.execute_access_runtime.call_args.args[1])}])
+        self.assertTrue(f.deadline.unknown)
+
+    def test_existing_v2_wire_is_valid_but_not_an_initial_v3_owner_command(self):
+        from one_access_device import OwnerHookFixture
+        f = OwnerHookFixture(self, "A_DENY")
+        f.command.update(schema_version=2, command_id="command_fixture", expected_version=1)
+        f.command["payload"] = {"access_id": f.scope["access_id"], "placement_id":"placement_fixture", "generation":1,
+            "entitlement_revision":3, "plan_hash":"a"*64, "command_id":"command_fixture", "desired_version":2,
+            "enabled":False, "expires_at":"2030-01-01T00:00:00Z", "device_limit":0, "quota_bytes":"0"}
+        parsed = one_access.validate_access_command(f.command, f.scope["node_id"], f.scope["tenant_id"])
+        self.assertEqual(parsed[0:3], ("command_fixture", 1, "access.update_entitlements"))
+        self.assertEqual(parsed[3]["schema_version"], 2)
+        with self.assertRaisesRegex(RuntimeError, "INITIAL_DISPATCH_UNVERIFIED"):
+            f.executor.cycle()
+        self.assertEqual(f.events, ["lock", "check", "lease", "unlock"])
+        f.agent.execute_access_runtime.assert_not_called()
+        self.assertEqual(f.data[f.journal / "execution.json"]["phase"], "LEASE_UNKNOWN")
 
 
 if __name__ == "__main__": unittest.main()

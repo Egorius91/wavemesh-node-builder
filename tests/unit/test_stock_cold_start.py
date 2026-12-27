@@ -151,7 +151,14 @@ class StockColdTests(unittest.TestCase):
             tenant_id=scope["tenant_id"],observed_version=scope["node_version"],access_runtime_path=artifact),
             last_health_state=state,runtime={"last_observation_at":stamp(now-timedelta(days=1)),"last_observation_hash":digest(state),
                 "last_observation_version":scope["node_version"]},placement_runtime_ready=lambda _:True)
-        executor=one_access.OneAccessExecutor(agent,scope,root)
+        from scoped_deadline import ScopedDeadline, ScopeTimeAuthority
+        authority=ScopeTimeAuthority(digest(scope),"readiness-fixture",scope["node_id"],scope["tenant_id"],scope["access_id"],
+            stamp(now-timedelta(seconds=60)),stamp(now+timedelta(minutes=8)),stamp(now+timedelta(minutes=6)),
+            stamp(now+timedelta(minutes=5)),1.0,0.1,4,1,2)
+        deadline=ScopedDeadline(scope,authority,verify_authority=lambda item:self.assertIs(item,authority))
+        executor=one_access.OneAccessExecutor(agent,scope,root,scoped_deadline=deadline)
+        # This test models installed custody, which the ordinary CLI must refuse.
+        executor._deadline_gate=lambda *,command_deadline=None: executor._phase_deadline(command_deadline).check()
         session=object.__new__(cold.StockColdSession);session.current=mock.Mock(return_value={})
         executor._stock_probe_session=session;executor._stock_probe_consumed=False
         executor._last_heartbeat_scope=digest(scope);executor._last_heartbeat_at=stamp(now);executor._last_heartbeat_abi=True
@@ -163,7 +170,9 @@ class StockColdTests(unittest.TestCase):
         memory={}
         def read(path,**_):return deepcopy(memory[path]) if path in memory else cfg
         def write(path,value):memory[path]=deepcopy(value);path.touch()
-        def ack(method,path,body,expected):
+        def ack(method,path,body,expected,*,scoped_deadline):
+            self.assertIs(scoped_deadline,deadline)
+            scoped_deadline.check()
             self.assertEqual(expected,(200,))
             return {"accepted":True,"observation_nonce":body["observation_nonce"],"readiness_sha256":digest(body)}
         transport.api_json=mock.Mock(side_effect=ack)

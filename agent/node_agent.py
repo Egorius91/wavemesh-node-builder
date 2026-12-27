@@ -612,7 +612,17 @@ class NodeAgent:
         self,
         command_type: str,
         payload: dict[str, Any],
+        *, scoped_deadline=None,
     ) -> dict[str, Any]:
+        if scoped_deadline is not None and payload.get("schema_version") == 3 and payload.get("enabled") is True:
+            return self._execute_scoped_enable_runtime(command_type, payload, scoped_deadline=scoped_deadline)
+        operation = None
+        if scoped_deadline is not None:
+            from scoped_deadline import ScopedDeadline, DeadlineStop
+            if not isinstance(scoped_deadline, ScopedDeadline) or scoped_deadline.command_id != payload.get("command_id"):
+                raise DeadlineStop("DEADLINE_RUNTIME_BINDING")
+            scoped_deadline.assert_runtime_payload(payload)
+            operation = scoped_deadline.slice(90)
         if not self.config.access_runtime_path.is_file():
             raise AgentError("Access runtime is not installed")
         if payload.get("schema_version") == 3 and not self.placement_runtime_ready(3):
@@ -623,35 +633,157 @@ class NodeAgent:
             os.chmod(directory, 0o700)
             request_path = Path(directory) / "request.json"
             output_path = Path(directory) / "material.json"
+            challenge = None
+            if operation is not None and payload.get("schema_version") == 3 and payload.get("enabled") is True:
+                challenge = {"nonce": secrets.token_hex(16), "command_id": scoped_deadline.command_id}
+                write_json_file(Path(directory) / "sync.json", challenge)
             write_json_file(
                 request_path,
                 {**payload, "operation": command_type},
             )
-            completed = subprocess.run(
-                [
-                    "/usr/bin/python3",
-                    str(self.config.access_runtime_path),
-                    "--request",
-                    str(request_path),
-                    "--state-root",
-                    str(self.config.access_state_root),
-                    "--output",
-                    str(output_path),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=90,
-                env={**os.environ, "LC_ALL": "C.UTF-8"},
-            )
-            if completed.returncode != 0 or not output_path.is_file():
-                raise AgentError("Access runtime failed")
-            material = read_json_file(output_path, default={})
-            if payload.get("schema_version") in {2, 3}:
-                validate_placement_material(material, payload)
-            else:
-                validate_access_material(material, payload["desired_version"])
+            try:
+                completed = subprocess.run(
+                    [
+                        "/usr/bin/python3",
+                        str(self.config.access_runtime_path),
+                        "--request",
+                        str(request_path),
+                        "--state-root",
+                        str(self.config.access_state_root),
+                        "--output",
+                        str(output_path),
+                        *(["--require-local-vless-sync"] if challenge is not None else []),
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=90 if operation is None else operation.timeout(),
+                    env={**os.environ, "LC_ALL": "C.UTF-8"},
+                )
+                if operation is not None: operation.confirm()
+                if completed.returncode != 0 or not output_path.is_file():
+                    raise AgentError("Access runtime failed")
+                material = read_json_file(output_path, default={})
+                if challenge is not None:
+                    if (not isinstance(material, dict) or set(material) != {"sync", "material"}
+                            or material["sync"] != challenge or not isinstance(material["material"], dict)):
+                        raise AgentError("Live sync confirmation unavailable")
+                    material = material["material"]
+                if payload.get("schema_version") in {2, 3}:
+                    validate_placement_material(material, payload)
+                else:
+                    validate_access_material(material, payload["desired_version"])
+                if operation is not None: operation.confirm()
+                return material
+            except Exception:
+                if scoped_deadline is not None: scoped_deadline.mark_unknown()
+                raise
+
+    def _execute_scoped_enable_runtime(self, command_type, payload, *, scoped_deadline):
+        """Dedicated positive CLI, no fallback to the ordinary subprocess path."""
+        from scoped_deadline import ScopedDeadline, DeadlineStop
+        from access_runtime import strict_object
+        from scoped_enable_completion import PrivateRuntimeDirectory
+        deadline = scoped_deadline
+        process = None
+        try:
+            if not isinstance(deadline, ScopedDeadline) or deadline.command_id != payload.get("command_id"):
+                raise DeadlineStop("DEADLINE_RUNTIME_BINDING")
+            deadline.assert_runtime_payload(payload)
+            original_claim = (deadline._root, deadline._end, deadline.lease_wire_sha256, os.getpid())
+            def require_original_claim():
+                if (deadline._root is not original_claim[0] or deadline._end != original_claim[1]
+                        or deadline.lease_wire_sha256 != original_claim[2] or os.getpid() != original_claim[3]):
+                    raise DeadlineStop("SCOPED_ENABLE_ORIGINAL_CHILD_LOST")
+                deadline.assert_runtime_payload(payload)
+                deadline.check()
+            if getattr(self, "_scoped_enable_pending", None) or getattr(self, "_scoped_enable_completion", None):
+                raise DeadlineStop("SCOPED_ENABLE_PRIOR_OWNER_PENDING")
+            if (not self.config.access_runtime_path.is_file() or not self.placement_runtime_ready(3)
+                    or os.name != "posix"):
+                raise DeadlineStop("SCOPED_ENABLE_PROCESS_BACKEND_REQUIRED")
+            operation = deadline.slice(90)
+            config_before = read_json_file(NODE_CONFIG_PATH, default={})
+            deadline.check()
+            work_root = self.config.env_path.parent
+            work_root.mkdir(parents=True, exist_ok=True)
+            # Keep directory/process references on every uncertain exit. Deleting
+            # an unknown child's input/output is not resource reconciliation.
+            directory = PrivateRuntimeDirectory(work_root)
+            pending = {"directory": directory, "process": None, "child": deadline,
+                       "lease": deadline.lease_wire_sha256, "end": deadline._end}
+            self._scoped_enable_pending = pending
+            os.chmod(directory.name, 0o700)
+            request_path = Path(directory.name) / "request.json"
+            output_path = Path(directory.name) / "material.json"
+            challenge = {"nonce": secrets.token_hex(16), "command_id": deadline.command_id}
+            write_json_file(request_path.with_name("sync.json"), challenge)
+            write_json_file(request_path, {**payload, "operation": command_type})
+            require_original_claim()
+            operation.timeout()
+            process = subprocess.Popen([
+                "/usr/bin/python3", str(self.config.access_runtime_path), "--request", str(request_path),
+                "--state-root", str(self.config.access_state_root), "--output", str(output_path),
+                "--require-local-vless-sync"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, start_new_session=True, close_fds=True,
+                env={**os.environ, "LC_ALL": "C.UTF-8"})
+            pending["process"] = process
+            # One own group and one exact child. A timeout neither proves process
+            # cancellation nor authorizes a second launch; references stay held.
+            process.communicate(timeout=operation.timeout())
+            require_original_claim()
+            process.wait(timeout=operation.timeout())
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+            operation.confirm()
+            require_original_claim()
+            if process.returncode != 0 or not output_path.is_file():
+                raise DeadlineStop("SCOPED_ENABLE_CLI_OUTCOME_UNKNOWN")
+            with output_path.open(encoding="utf8") as source:
+                envelope = json.load(source, object_pairs_hook=strict_object)
+            config_after = read_json_file(NODE_CONFIG_PATH, default={})
+            require_original_claim()
+            material, completion = self._complete_scoped_enable_runtime(command_type, payload, envelope,
+                scoped_deadline=deadline, challenge=challenge, process=process,
+                config_before=config_before, config_after=config_after)
+            operation.confirm()
+            directory.cleanup()
+            deadline.check()
+            self._scoped_enable_completion = completion
+            self._scoped_enable_pending = None
             return material
+        except BaseException:
+            if isinstance(deadline, ScopedDeadline):
+                deadline.mark_unknown()
+            raise
+
+    def _complete_scoped_enable_runtime(self, command_type, payload, envelope, *, scoped_deadline,
+                                       challenge, process, config_before, config_after):
+        from scoped_enable_completion import complete_scoped_enable_runtime
+        material, completion = complete_scoped_enable_runtime(command_type, payload, envelope,
+            scoped_deadline=scoped_deadline, challenge=challenge, process=process,
+            config_before=config_before, config_after=config_after)
+        validate_placement_material(material, payload)
+        completion.require(scoped_deadline, payload, material)
+        return material, completion
+
+    def require_scoped_enable_handback(self, payload, material, *, scoped_deadline):
+        """No release inferred from CLI success or the final #265 observation."""
+        from scoped_deadline import DeadlineStop
+        from scoped_enable_completion import ScopedEnableCompletion
+        completion = getattr(self, "_scoped_enable_completion", None)
+        try:
+            if type(completion) is not ScopedEnableCompletion or getattr(self, "_scoped_enable_pending", None):
+                raise DeadlineStop("SCOPED_ENABLE_COMPLETION_REQUIRED")
+            completion.require(scoped_deadline, payload, material)
+            # No current producer binds this observation to retained phase-owner
+            # custody and excludes external writers through the acceptance point.
+            # Keep the proof/claim for reconciliation; never clear old custody.
+            raise DeadlineStop("SCOPED_RUNTIME_RESOURCE_HANDBACK_REQUIRED")
+        except BaseException:
+            scoped_deadline.mark_unknown()
+            raise
 
     def cleanup_replaced_access_runtime(self, payload: dict[str, Any]) -> None:
         work_root = self.config.env_path.parent
@@ -701,7 +833,12 @@ class NodeAgent:
         except Exception:  # noqa: BLE001 - the next lease expiry remains the recovery path
             LOG.warning("Could not report access command failure")
 
-    def _record_mtls_status(self, status: dict[str, Any]) -> None:
+    def _record_mtls_status(self, status: dict[str, Any], *, scoped_deadline=None) -> None:
+        if scoped_deadline is not None:
+            scoped_deadline.check()
+            scoped_deadline.mark_unknown()
+            from scoped_deadline import DeadlineStop
+            raise DeadlineStop("DEADLINE_HEARTBEAT_STATUS_JOURNAL_REQUIRED")
         assert_redacted(status)
         if status == self.last_mtls_status:
             return
@@ -888,7 +1025,13 @@ class NodeAgent:
         except FileNotFoundError:
             pass
 
-    def collect_and_send_observation(self, *, one_access_probe=None) -> None:
+    def collect_and_send_observation(self, *, one_access_probe=None, scoped_deadline=None) -> None:
+        if scoped_deadline is not None:
+            from scoped_deadline import ScopedDeadline, DeadlineStop
+            if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+            scoped_deadline.check()
+            scoped_deadline.mark_unknown()
+            raise DeadlineStop("DEADLINE_HEALTH_FILES_JOURNAL_REQUIRED")
         config = read_json_file(NODE_CONFIG_PATH, default={})
         if (config.get("node") or {}).get("role") == "exit":
             route_health = run_json_command(["wavemesh", "diagnostics", "--json"], timeout=90)
@@ -995,7 +1138,12 @@ class NodeAgent:
             pending["state"].get("total_exits"),
         )
 
-    def build_heartbeat_payload(self, *, scoped_executor=None) -> dict[str, Any]:
+    def build_heartbeat_payload(self, *, scoped_executor=None, scoped_deadline=None) -> dict[str, Any]:
+        if scoped_deadline is not None:
+            scoped_deadline.check()
+            scoped_deadline.mark_unknown()
+            from scoped_deadline import DeadlineStop
+            raise DeadlineStop("DEADLINE_HEARTBEAT_FILES_REQUIRED")
         state = self.last_health_state
         node_status = str(state.get("node_status", "unknown"))
         status = "active" if node_status == "healthy" else "degraded"
@@ -1072,7 +1220,13 @@ class NodeAgent:
         except Exception:
             return False
 
-    def send_heartbeat(self, payload: dict[str, Any] | None = None) -> None:
+    def send_heartbeat(self, payload: dict[str, Any] | None = None, *, scoped_deadline=None) -> None:
+        if scoped_deadline is not None:
+            scoped_deadline.check()
+            if type(payload) is not dict or not payload or getattr(self,"managed_observer",None) is not None:
+                scoped_deadline.mark_unknown()
+                from scoped_deadline import DeadlineStop
+                raise DeadlineStop("DEADLINE_HEARTBEAT_OBSERVER_OR_PAYLOAD_REQUIRED")
         body=payload or self.build_heartbeat_payload()
         observer=getattr(self,'managed_observer',None)
         attempt=None
@@ -1087,8 +1241,13 @@ class NodeAgent:
         succeeded=False
         try:
             observation={"heartbeat_receipt":receipts.append} if attempt is not None else {}
+            if scoped_deadline is not None: observation["scoped_deadline"]=scoped_deadline
             self.api_json("POST",f"internal/v1/nodes/{self.config.node_id}/heartbeat",body,expected=(204,),**observation)
+            if scoped_deadline is not None: scoped_deadline.check()
             succeeded=True
+        except BaseException:
+            if scoped_deadline is not None: scoped_deadline.mark_unknown()
+            raise
         finally:
             if attempt is not None:
                 # The callback only buffers validated metadata. Disk work occurs
@@ -1113,7 +1272,23 @@ class NodeAgent:
         headers: dict[str, str] | None = None,
         *,
         heartbeat_receipt: Any | None = None,
+        scoped_deadline=None,
     ) -> dict[str, Any]:
+        if scoped_deadline is not None:
+            from scoped_deadline import ScopedDeadline, DeadlineStop
+            if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+            try:
+                scoped_deadline.check()
+                if self.config.auth_mode!="mtls" or self.mtls_runtime is None:
+                    raise DeadlineStop("DEADLINE_MTLS_IDENTITY_REQUIRED")
+                observation={} if heartbeat_receipt is None else {"heartbeat_receipt":heartbeat_receipt}
+                result=self.mtls_runtime.api_json(method,path,payload,expected=expected,headers=headers,
+                    scoped_deadline=scoped_deadline,**observation)
+                scoped_deadline.check()
+                return result
+            except BaseException:
+                scoped_deadline.mark_unknown()
+                raise DeadlineStop("DEADLINE_API_UNKNOWN_NO_REPLAY") from None
         if self.config.auth_mode in {"bootstrap-mtls", "mtls"}:
             if self.mtls_runtime is None:
                 raise AgentError("mTLS primary transport is not configured")
@@ -1307,21 +1482,34 @@ def build_observation_state(route_health: dict[str, Any], auto_health: dict[str,
     }
 
 
-def run_json_command(command: list[str], timeout: int) -> dict[str, Any]:
-    completed = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env={**os.environ, "LC_ALL": "C.UTF-8"},
-    )
-    if completed.returncode != 0:
-        raise AgentError(f"Command failed with exit code {completed.returncode}: {' '.join(command[:3])}")
-    decoded = json.loads(completed.stdout)
-    if not isinstance(decoded, dict):
-        raise AgentError("WaveMesh CLI returned a non-object JSON response")
-    return decoded
+def run_json_command(command: list[str], timeout: int, *, scoped_deadline=None) -> dict[str, Any]:
+    operation = None
+    if scoped_deadline is not None:
+        from scoped_deadline import ScopedDeadline, DeadlineStop
+        if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+        operation = scoped_deadline.slice(timeout)
+    try:
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout if operation is None else operation.timeout(),
+            env={**os.environ, "LC_ALL": "C.UTF-8"},
+        )
+        if operation is not None: operation.confirm()
+        if completed.returncode != 0:
+            raise AgentError(f"Command failed with exit code {completed.returncode}: {' '.join(command[:3])}")
+        decoded = json.loads(completed.stdout)
+        if not isinstance(decoded, dict):
+            raise AgentError("WaveMesh CLI returned a non-object JSON response")
+        if operation is not None: operation.confirm()
+        return decoded
+    except BaseException:
+        if scoped_deadline is None: raise
+        scoped_deadline.mark_unknown()
+        from scoped_deadline import DeadlineStop
+        raise DeadlineStop("DEADLINE_PROCESS_UNKNOWN_NO_REPLAY") from None
 
 
 def generate_token() -> str:

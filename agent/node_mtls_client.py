@@ -111,12 +111,40 @@ class NodeMtlsTransport:
         config: MtlsClientConfig,
         state: NodeMtlsState | None = None,
         opener: OpenUrl | None = None,
+        *, scoped_backend=None,
     ) -> None:
         self.config = config
         self.state = state or NodeMtlsState(config.state_root)
         self.opener = opener or request.urlopen
+        self.scoped_backend = scoped_backend
 
-    def api_json(
+    def assert_scoped_deadline_supported(self, deadline):
+        from scoped_io import AbsoluteHttpBackend
+        from scoped_deadline import DeadlineStop
+        if self.config.auth_mode != "mtls" or not isinstance(self.scoped_backend, AbsoluteHttpBackend):
+            deadline.mark_unknown()
+            raise DeadlineStop("DEADLINE_ABSOLUTE_HTTP_BACKEND_REQUIRED")
+        self.scoped_backend.require_bound(self.config.api_base, deadline, "api-mtls")
+
+    def api_json(self, method, path, payload, expected, headers=None, *,
+                 certificate_request=False, heartbeat_receipt=None, scoped_deadline=None):
+        if scoped_deadline is None:
+            return self._api_json(method,path,payload,expected,headers,
+                certificate_request=certificate_request,heartbeat_receipt=heartbeat_receipt)
+        from scoped_deadline import DeadlineStop
+        try:
+            self.assert_scoped_deadline_supported(scoped_deadline)
+            if certificate_request:
+                raise DeadlineStop("DEADLINE_CERTIFICATE_LIFECYCLE_UNSUPPORTED")
+            result = self._api_json(method,path,payload,expected,headers,
+                heartbeat_receipt=heartbeat_receipt,scoped_deadline=scoped_deadline)
+            scoped_deadline.check()
+            return result
+        except BaseException:
+            scoped_deadline.mark_unknown()
+            raise DeadlineStop("DEADLINE_IO_UNKNOWN_NO_REPLAY") from None
+
+    def _api_json(
         self,
         method: str,
         path: str,
@@ -126,16 +154,20 @@ class NodeMtlsTransport:
         *,
         certificate_request: bool = False,
         heartbeat_receipt: Callable[[dict[str, Any]], None] | None = None,
+        scoped_deadline=None,
     ) -> dict[str, Any]:
+        if scoped_deadline is not None:
+            self.assert_scoped_deadline_supported(scoped_deadline)
         observe = (heartbeat_receipt is not None and self.config.auth_mode == "mtls"
             and not certificate_request and method.upper() == "POST"
             and path.lstrip("/") == f"internal/v1/nodes/{self.config.node_id}/heartbeat")
         identities: list[ActiveIdentity] = []
+        timing = {} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}
         if observe:
             auth_headers, ssl_context = self._authentication(
-                certificate_request=certificate_request, identity_sink=identities)
+                certificate_request=certificate_request, identity_sink=identities, **timing)
         else:
-            auth_headers, ssl_context = self._authentication(certificate_request=certificate_request)
+            auth_headers, ssl_context = self._authentication(certificate_request=certificate_request, **timing)
         fingerprint = None
         if identities:
             try:
@@ -163,11 +195,10 @@ class NodeMtlsTransport:
             method=method,
         )
         try:
-            with self.opener(
-                req,
-                timeout=self.config.request_timeout_seconds,
-                context=ssl_context,
-            ) as response:
+            options = {} if scoped_deadline is None else {
+                "scoped_deadline":scoped_deadline,"base_url":self.config.api_base,"role":"api-mtls"}
+            opener = self.opener if scoped_deadline is None else self.scoped_backend.open
+            with opener(req,timeout=self.config.request_timeout_seconds,context=ssl_context,**options) as response:
                 status = response.status
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
                 if observe:
@@ -205,6 +236,7 @@ class NodeMtlsTransport:
             except Exception:
                 pass  # A committed heartbeat must not be retried for evidence work.
         if not raw:
+            if scoped_deadline is not None: response.confirm()
             return {}
         try:
             decoded = json.loads(raw.decode("utf-8"))
@@ -212,19 +244,25 @@ class NodeMtlsTransport:
             raise MtlsClientError("SaaS returned invalid JSON") from exc
         if not isinstance(decoded, dict):
             raise MtlsClientError("SaaS returned a non-object JSON response")
+        if scoped_deadline is not None: response.confirm()
         return decoded
 
     def _authentication(self, *, certificate_request: bool,
-                        identity_sink: list[ActiveIdentity] | None = None) -> tuple[dict[str, str], ssl.SSLContext]:
+                        identity_sink: list[ActiveIdentity] | None = None, scoped_deadline=None) -> tuple[dict[str, str], ssl.SSLContext]:
+        if scoped_deadline is not None and self.config.auth_mode != "mtls":
+            scoped_deadline.mark_unknown()
+            from scoped_deadline import DeadlineStop
+            raise DeadlineStop("DEADLINE_MTLS_IDENTITY_REQUIRED")
         del certificate_request  # mode and active state fully determine transport authentication
         if self.config.auth_mode == "bearer":
             return self._bearer_authentication()
-        active = self.state.active_identity(self.config.expected_identity_uri)
+        timing = {} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}
+        active = self.state.active_identity(self.config.expected_identity_uri, **timing)
         if self.config.auth_mode == "bootstrap-mtls" and active is None:
             return self._bearer_authentication()
         if active is None:
             raise MtlsClientError("mTLS authentication requires an active local identity")
-        context = build_mtls_ssl_context(active, self.config.server_ca_file)
+        context = build_mtls_ssl_context(active, self.config.server_ca_file, **timing)
         if identity_sink is not None:
             identity_sink.append(active)
         return {}, context
@@ -371,7 +409,14 @@ class NodeCertificateLifecycleClient:
 def build_mtls_ssl_context(
     active: ActiveIdentity,
     server_ca_file: Path | None = None,
+    *, scoped_deadline=None,
 ) -> ssl.SSLContext:
+    if scoped_deadline is not None:
+        from scoped_deadline import ScopedDeadline, DeadlineStop
+        if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+        scoped_deadline.check()
+        scoped_deadline.mark_unknown()
+        raise DeadlineStop("DEADLINE_TLS_IDENTITY_FILES_REQUIRED")
     context = ssl.create_default_context(
         purpose=ssl.Purpose.SERVER_AUTH,
         cafile=str(server_ca_file) if server_ca_file is not None else None,
@@ -407,27 +452,41 @@ def certificate_rotation_due(
     return current >= due_at
 
 
-def parse_certificate_expiry(active: ActiveIdentity, openssl_binary: str = "openssl") -> datetime:
-    completed = subprocess.run(
-        [openssl_binary, "x509", "-in", str(active.certificate), "-noout", "-enddate"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        env={"PATH": os.environ.get("PATH", ""), "LANG": "C", "LC_ALL": "C"},
-    )
-    if completed.returncode != 0:
-        raise MtlsClientError("Active certificate expiry could not be read")
-    line = completed.stdout.strip()
-    if not line.startswith("notAfter="):
-        raise MtlsClientError("Active certificate expiry output is invalid")
+def parse_certificate_expiry(active: ActiveIdentity, openssl_binary: str = "openssl", *, scoped_deadline=None) -> datetime:
+    operation = None
+    if scoped_deadline is not None:
+        from scoped_deadline import ScopedDeadline, DeadlineStop
+        if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+        operation = scoped_deadline.slice(15)
     try:
-        return datetime.strptime(
-            line[len("notAfter=") :],
-            "%b %d %H:%M:%S %Y %Z",
-        ).replace(tzinfo=timezone.utc)
-    except ValueError as exc:
-        raise MtlsClientError("Active certificate expiry timestamp is invalid") from exc
+        completed = subprocess.run(
+            [openssl_binary, "x509", "-in", str(active.certificate), "-noout", "-enddate"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15 if operation is None else operation.timeout(),
+            env={"PATH": os.environ.get("PATH", ""), "LANG": "C", "LC_ALL": "C"},
+        )
+        if operation is not None: operation.confirm()
+        if completed.returncode != 0:
+            raise MtlsClientError("Active certificate expiry could not be read")
+        line = completed.stdout.strip()
+        if not line.startswith("notAfter="):
+            raise MtlsClientError("Active certificate expiry output is invalid")
+        try:
+            expires = datetime.strptime(
+                line[len("notAfter=") :],
+                "%b %d %H:%M:%S %Y %Z",
+            ).replace(tzinfo=timezone.utc)
+            if operation is not None: operation.confirm()
+            return expires
+        except ValueError as exc:
+            raise MtlsClientError("Active certificate expiry timestamp is invalid") from exc
+    except BaseException:
+        if scoped_deadline is None: raise
+        scoped_deadline.mark_unknown()
+        from scoped_deadline import DeadlineStop
+        raise DeadlineStop("DEADLINE_PROCESS_UNKNOWN_NO_REPLAY") from None
 
 
 def sanitized_lifecycle_metadata(result: CertificateLifecycleResult) -> dict[str, Any]:
