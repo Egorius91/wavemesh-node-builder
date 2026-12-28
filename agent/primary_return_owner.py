@@ -37,9 +37,14 @@ def read_trust(raw):
         raise ReturnStop("PRIMARY_RETURN_UNVERIFIED") from exc
     hashes = ("scope_sha256", "window_sha256", "cold_source_sha256",
               "custody_approval_sha256", "expected_egress_ref")
+    version = trust.get("schema")
+    require(version in ("wm-primary-return-trust/1", "wm-primary-return-trust/2"))
+    extra = {"session_clock"} if version == "wm-primary-return-trust/2" else set()
     require(set(trust) == {"schema", "scope_id", "sender_holder", "receiver_holder",
-                           "address_family", "clock_error_ms", *hashes})
-    require(trust["schema"] == "wm-primary-return-trust/1")
+                           "address_family", "clock_error_ms", *hashes, *extra})
+    if extra:
+        from primary_session_order import clock_terms
+        clock_terms(trust)
     require(all(type(trust[k]) is str and re.fullmatch(r"[a-f0-9]{64}", trust[k]) for k in hashes))
     require(all(type(trust[k]) is str and re.fullmatch(r"[-A-Za-z0-9_]{8,128}", trust[k])
                 for k in ("sender_holder", "receiver_holder")))
@@ -68,7 +73,7 @@ def instant():
 class RetainedPrimary:
     """No mutation of the original path. Never try B or reissue on failure."""
 
-    def __init__(self, *, clock, custody, session, sender, receiver):
+    def __init__(self, *, clock, custody, session, sender, receiver, order_verifier=None):
         require(type(clock) is ClockOwner)
         self._pid = os.getpid()
         self._thread = threading.current_thread()
@@ -83,6 +88,9 @@ class RetainedPrimary:
         raw, expected, profile_pin = self._binding
         self._trust, self._trust_sha256 = read_trust(raw)
         trust = self._trust
+        self._ordered = trust["schema"] == "wm-primary-return-trust/2"
+        self._verify_order = order_verifier
+        require(callable(order_verifier) if self._ordered else order_verifier is None)
         self._primary()
         require(len(profile_pin) == 64 and sender is not receiver)
         self._holders = (sender.identity(), receiver.identity())
@@ -108,6 +116,11 @@ class RetainedPrimary:
         facts = self._primary()
         require(self._custody() == self._binding)
         require((self._sender.identity(), self._receiver.identity()) == self._holders)
+        if self._ordered:
+            clock = self._trust["session_clock"]
+            for role, actor in (("sender", self._sender), ("receiver", self._receiver)):
+                require(actor.order_binding() == (role, digest(self._trust), clock[role+"_process_sha256"],
+                                                  clock[role+"_key"]))
         c, j, current = self._snapshot()
         require(self._initial == (c, j, current))
         _, expected, profile = self._binding
@@ -159,11 +172,16 @@ class RetainedPrimary:
             require(s["new_vless_session"] is True and r["new_connection"] is True)
             for k, value in dict(common, request_tag=tag).items():
                 require(s[k] == value == r[k])
+            if self._ordered:
+                from primary_session_order import verify_session, millis
+                require(verify_session(trust, s, r, self._verify_order))
+                require(millis(c["issued_at"]) + 2 * trust["clock_error_ms"] <= millis(s["session_started_at"]))
             owner = {k: c[k] for k in ("scope_sha256", "window_sha256", "window_manifest_sha256",
                                         "journal_sha256", "core_birth_sha256", "config_raw_sha256")}
             owner.update(schema="wm-primary-held-current/1", receipt_raw_sha256=digest(c),
                          observed_at=instant(), held_current=True)
-            packet = dict(schema="wm-primary-return/1", cold=c, held_journal=j,
+            packet = dict(schema="wm-primary-return/2" if self._ordered else "wm-primary-return/1",
+                          cold=c, held_journal=j,
                           current_journal=current, owner_readback=owner, sender=s, receiver=r)
             # Keep the exact proof that was observed, never the caller's copy.
             self._observed = deepcopy(packet)
