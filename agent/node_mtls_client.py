@@ -169,7 +169,10 @@ class NodeMtlsTransport:
         else:
             auth_headers, ssl_context = self._authentication(certificate_request=certificate_request, **timing)
         fingerprint = None
-        if identities:
+        if identities and scoped_deadline is not None:
+            from scoped_identity import current
+            fingerprint = current(scoped_deadline, active=identities[0], context=ssl_context).fingerprint
+        elif identities:
             try:
                 fingerprint = _observation_certificate_fingerprint(identities[0])
             except Exception:
@@ -198,9 +201,16 @@ class NodeMtlsTransport:
             options = {} if scoped_deadline is None else {
                 "scoped_deadline":scoped_deadline,"base_url":self.config.api_base,"role":"api-mtls"}
             opener = self.opener if scoped_deadline is None else self.scoped_backend.open
+            if scoped_deadline is not None:
+                from scoped_identity import current
+                current(scoped_deadline, state=self.state, client=self.config,
+                        backend=self.scoped_backend, context=ssl_context)
             with opener(req,timeout=self.config.request_timeout_seconds,context=ssl_context,**options) as response:
                 status = response.status
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
+                if scoped_deadline is not None:
+                    current(scoped_deadline, state=self.state, client=self.config,
+                            backend=self.scoped_backend, context=ssl_context)
                 if observe:
                     try:
                         receipt_headers = response.headers.get_all("x-wavevpn-heartbeat-observation", [])
@@ -415,8 +425,11 @@ def build_mtls_ssl_context(
         from scoped_deadline import ScopedDeadline, DeadlineStop
         if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
         scoped_deadline.check()
-        scoped_deadline.mark_unknown()
-        raise DeadlineStop("DEADLINE_TLS_IDENTITY_FILES_REQUIRED")
+        if getattr(scoped_deadline._root, "_initial_identity", None) is None:
+            scoped_deadline.mark_unknown()
+            raise DeadlineStop("DEADLINE_TLS_IDENTITY_FILES_REQUIRED")
+        from scoped_identity import current
+        return current(scoped_deadline, active=active, server_ca_file=server_ca_file).context
     context = ssl.create_default_context(
         purpose=ssl.Purpose.SERVER_AUTH,
         cafile=str(server_ca_file) if server_ca_file is not None else None,
@@ -457,6 +470,9 @@ def parse_certificate_expiry(active: ActiveIdentity, openssl_binary: str = "open
     if scoped_deadline is not None:
         from scoped_deadline import ScopedDeadline, DeadlineStop
         if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+        if hasattr(scoped_deadline._root, "_initial_identity"):
+            from scoped_identity import current
+            return current(scoped_deadline, active=active).expiry
         operation = scoped_deadline.slice(15)
     try:
         completed = subprocess.run(

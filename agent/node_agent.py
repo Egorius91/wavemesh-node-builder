@@ -612,8 +612,13 @@ class NodeAgent:
         self,
         command_type: str,
         payload: dict[str, Any],
-        *, scoped_deadline=None,
+        *, scoped_deadline=None, initial_owner=None,
     ) -> dict[str, Any]:
+        if initial_owner is not None:
+            from one_access_owner import InitialOwner
+            if type(initial_owner) is not InitialOwner or scoped_deadline is None:
+                raise AgentError("Initial command owner is unverified")
+            return initial_owner.run(self, command_type, payload, scoped_deadline)
         if scoped_deadline is not None and payload.get("schema_version") == 3 and payload.get("enabled") is True:
             return self._execute_scoped_enable_runtime(command_type, payload, scoped_deadline=scoped_deadline)
         operation = None
@@ -836,6 +841,9 @@ class NodeAgent:
     def _record_mtls_status(self, status: dict[str, Any], *, scoped_deadline=None) -> None:
         if scoped_deadline is not None:
             scoped_deadline.check()
+            if getattr(scoped_deadline._root, "_initial_identity", None) is not None:
+                from scoped_observation import require_ledger
+                return require_ledger(self, scoped_deadline, "HEARTBEAT").status(status)
             scoped_deadline.mark_unknown()
             from scoped_deadline import DeadlineStop
             raise DeadlineStop("DEADLINE_HEARTBEAT_STATUS_JOURNAL_REQUIRED")
@@ -1026,22 +1034,36 @@ class NodeAgent:
             pass
 
     def collect_and_send_observation(self, *, one_access_probe=None, scoped_deadline=None) -> None:
+        ledger = None
+        timing = {}
         if scoped_deadline is not None:
             from scoped_deadline import ScopedDeadline, DeadlineStop
             if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
             scoped_deadline.check()
-            scoped_deadline.mark_unknown()
-            raise DeadlineStop("DEADLINE_HEALTH_FILES_JOURNAL_REQUIRED")
-        config = read_json_file(NODE_CONFIG_PATH, default={})
+            if getattr(scoped_deadline._root, "_initial_identity", None) is None:
+                scoped_deadline.mark_unknown()
+                raise DeadlineStop("DEADLINE_HEALTH_FILES_JOURNAL_REQUIRED")
+            from scoped_observation import require_ledger
+            ledger = require_ledger(self, scoped_deadline, "OBSERVATION")
+            config = ledger.begin(one_access_probe)
+            timing = {"scoped_deadline": scoped_deadline}
+        else:
+            if hasattr(self, "_scoped_probe_owner") or "scoped_probe_pending" in getattr(self, "runtime", {}):
+                raise AgentError("Scoped probe reconciliation required")
+            config = read_json_file(NODE_CONFIG_PATH, default={})
         if (config.get("node") or {}).get("role") == "exit":
             route_health = run_json_command(["wavemesh", "diagnostics", "--json"], timeout=90)
             auto_health = {}
         else:
-            route_health = run_json_command(["wavemesh", "cascade", "health", "--json"], timeout=90)
-            auto_health = run_json_command(["wavemesh", "cascade", "auto", "health", "--json"], timeout=90)
+            route_health = run_json_command(["wavemesh", "cascade", "health", "--json"], timeout=90, **timing)
+            if ledger is not None:
+                ledger.read()
+            auto_health = run_json_command(["wavemesh", "cascade", "auto", "health", "--json"], timeout=90, **timing)
         state = build_observation_state(route_health, auto_health)
         if one_access_probe is not None:
             # Trusted in-process opt-in adapter only; no env/header/body flag.
+            if ledger is not None:
+                ledger.read()
             scoped = one_access_probe(config)
             if (not isinstance(scoped, dict) or set(scoped) != {"healthy_exits", "total_exits", "node_status"}
                     or type(scoped["total_exits"]) is not int or scoped["total_exits"] != 2
@@ -1057,6 +1079,8 @@ class NodeAgent:
             if prepared is not None:
                 state.update(prepared)
         assert_redacted(state)
+        if ledger is not None:
+            return ledger.observe(state)
         self.last_health_state = state
 
         # The SaaS consumer replaces the complete Node.observedState. Keep a
@@ -1139,15 +1163,21 @@ class NodeAgent:
         )
 
     def build_heartbeat_payload(self, *, scoped_executor=None, scoped_deadline=None) -> dict[str, Any]:
+        ledger = None
+        timing = {}
         if scoped_deadline is not None:
             scoped_deadline.check()
-            scoped_deadline.mark_unknown()
-            from scoped_deadline import DeadlineStop
-            raise DeadlineStop("DEADLINE_HEARTBEAT_FILES_REQUIRED")
+            if getattr(scoped_deadline._root, "_initial_identity", None) is None:
+                scoped_deadline.mark_unknown()
+                from scoped_deadline import DeadlineStop
+                raise DeadlineStop("DEADLINE_HEARTBEAT_FILES_REQUIRED")
+            from scoped_observation import require_ledger
+            ledger = require_ledger(self, scoped_deadline, "HEARTBEAT")
+            timing = {"scoped_deadline": scoped_deadline}
         state = self.last_health_state
         node_status = str(state.get("node_status", "unknown"))
         status = "active" if node_status == "healthy" else "degraded"
-        config = read_json_file(NODE_CONFIG_PATH, default={})
+        config = ledger.heartbeat_config(scoped_executor) if ledger is not None else read_json_file(NODE_CONFIG_PATH, default={})
         builder_version = str((config.get("builder") or {}).get("version") or "unknown")
         node_role = str((config.get("node") or {}).get("role") or "unknown")
         command_ready = (
@@ -1170,8 +1200,8 @@ class NodeAgent:
             "command_execution": command_ready,
             "access_lifecycle": command_ready,
             "access_entitlements_v2": command_ready,
-            "access_placements_v2": installed_runtime and self.placement_runtime_ready(),
-            "access_quota_v3": installed_runtime and self.placement_runtime_ready(3),
+            "access_placements_v2": installed_runtime and self.placement_runtime_ready(**timing),
+            "access_quota_v3": installed_runtime and self.placement_runtime_ready(3, **timing),
             "access_replacement_prepare_v1": command_ready,
             "node_role": node_role,
             "cascade_routes_total": len(state.get("routes") or []),
@@ -1185,6 +1215,8 @@ class NodeAgent:
             # A saved receipt, template, heartbeat or matching PID cannot
             # manufacture the unavailable stock full-execution guarantee.
             capabilities["prepared_eu_paths_v1"] = False
+        if ledger is not None and "edge_v1" in ((config.get("network") or {}).get("subscription") or {}):
+            raise AgentError("Scoped heartbeat cannot perform an external edge check")
         route_key, edge_ready = subscription_edge_status(config)
         if route_key:
             capabilities["subscription_edge_v1"] = route_key
@@ -1192,7 +1224,7 @@ class NodeAgent:
         if not edge_ready:
             status = "degraded"
         assert_redacted(capabilities)
-        return {
+        body = {
             "agent_version": AGENT_VERSION,
             "builder_version": builder_version,
             "observed_version": self.config.observed_version,
@@ -1200,8 +1232,11 @@ class NodeAgent:
             "capabilities": capabilities,
             "sent_at": format_timestamp(datetime.now(timezone.utc)),
         }
+        if ledger is not None:
+            ledger.remember(body)
+        return body
 
-    def placement_runtime_ready(self, schema: int = 2) -> bool:
+    def placement_runtime_ready(self, schema: int = 2, *, scoped_deadline=None) -> bool:
         """Read-only installed-runtime probe, cached by actual artifact bytes."""
         try:
             path = self.config.access_runtime_path
@@ -1210,7 +1245,8 @@ class NodeAgent:
             if cached is not None and cached[0] == digest:
                 result = cached[1]
             else:
-                result = run_json_command(["/usr/bin/python3", str(path), "--capabilities"], timeout=10)
+                timing = {} if scoped_deadline is None else {"scoped_deadline": scoped_deadline}
+                result = run_json_command(["/usr/bin/python3", str(path), "--capabilities"], timeout=10, **timing)
                 self._placement_runtime_probe = (digest, result)
             v2 = {"access_command_schemas": [1, 2], "placement_fence": 3, "disable_absent": True, "unknown_effect_barrier": 1}
             v3 = {"access_command_schemas": [1, 2, 3], "placement_fence": 5, "disable_absent": True,
@@ -1221,12 +1257,18 @@ class NodeAgent:
             return False
 
     def send_heartbeat(self, payload: dict[str, Any] | None = None, *, scoped_deadline=None) -> None:
+        if scoped_deadline is None and (hasattr(self, "_scoped_probe_owner")
+                                        or "scoped_probe_pending" in getattr(self, "runtime", {})):
+            raise AgentError("Scoped probe reconciliation required")
         if scoped_deadline is not None:
             scoped_deadline.check()
             if type(payload) is not dict or not payload or getattr(self,"managed_observer",None) is not None:
                 scoped_deadline.mark_unknown()
                 from scoped_deadline import DeadlineStop
                 raise DeadlineStop("DEADLINE_HEARTBEAT_OBSERVER_OR_PAYLOAD_REQUIRED")
+            if hasattr(scoped_deadline._root, "_initial_identity"):
+                from scoped_observation import require_ledger
+                return require_ledger(self, scoped_deadline, "HEARTBEAT").heartbeat(payload)
         body=payload or self.build_heartbeat_payload()
         observer=getattr(self,'managed_observer',None)
         attempt=None

@@ -241,8 +241,11 @@ class NodeMtlsState:
             from scoped_deadline import ScopedDeadline, DeadlineStop
             if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
             scoped_deadline.check()
-            scoped_deadline.mark_unknown()
-            raise DeadlineStop("DEADLINE_IDENTITY_CUSTODY_REQUIRED")
+            if getattr(scoped_deadline._root, "_initial_identity", None) is None:
+                scoped_deadline.mark_unknown()
+                raise DeadlineStop("DEADLINE_IDENTITY_CUSTODY_REQUIRED")
+            from scoped_identity import current
+            return current(scoped_deadline, state=self, uri=expected_identity_uri).active
         self._ensure_layout()
         if not self.active_link.exists() and not self.active_link.is_symlink():
             return None

@@ -150,7 +150,8 @@ class StockColdTests(unittest.TestCase):
         agent=SimpleNamespace(mtls_runtime=transport,config=SimpleNamespace(auth_mode="mtls",command_mode="disabled",node_id=scope["node_id"],
             tenant_id=scope["tenant_id"],observed_version=scope["node_version"],access_runtime_path=artifact),
             last_health_state=state,runtime={"last_observation_at":stamp(now-timedelta(days=1)),"last_observation_hash":digest(state),
-                "last_observation_version":scope["node_version"]},placement_runtime_ready=lambda _:True)
+                "last_observation_version":scope["node_version"]},
+            placement_runtime_ready=lambda _, *, scoped_deadline: scoped_deadline is deadline)
         from scoped_deadline import ScopedDeadline, ScopeTimeAuthority
         authority=ScopeTimeAuthority(digest(scope),"readiness-fixture",scope["node_id"],scope["tenant_id"],scope["access_id"],
             stamp(now-timedelta(seconds=60)),stamp(now+timedelta(minutes=8)),stamp(now+timedelta(minutes=6)),

@@ -6,6 +6,7 @@ from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import json
 import os
 import sys
 import tempfile
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "agent"), str(ROOT / "scripts/lib")]
 from test_one_access_scoped import fixture
 import one_access
+import one_access_owner
 import one_access_probes
 import node_agent
 import stock_cold_start
@@ -86,19 +88,21 @@ class OwnerHookFixture:
         transport.config = SimpleNamespace(node_id=self.scope["node_id"], tenant_id=self.scope["tenant_id"])
         transport.status = lambda: SimpleNamespace(capability=lambda: {"state": "SHADOW_ACTIVE"})
         transport.api_json = mock.Mock(side_effect=self.wire)
+        transport.assert_scoped_deadline_supported = lambda d: d.check()
         self.transport = transport
         artifact = self.root / "runtime.py"
         artifact.write_bytes(b"not executed: unit ABI boundary")
         self.agent = SimpleNamespace(
             mtls_runtime=transport,
             config=SimpleNamespace(auth_mode="mtls", command_mode="disabled", node_id=self.scope["node_id"],
-                tenant_id=self.scope["tenant_id"], observed_version=self.scope["node_version"], access_runtime_path=artifact),
-            runtime={}, last_health_state={}, placement_runtime_ready=lambda _: True,
+                tenant_id=self.scope["tenant_id"], observed_version=self.scope["node_version"], access_runtime_path=artifact,
+                env_path=self.root / "agent.env", access_state_root=self.root),
+            runtime={}, last_health_state={}, placement_runtime_ready=lambda _, **kw: True,
             execute_access_runtime=mock.Mock(side_effect=self.runtime),
             _record_mtls_status=mock.Mock(), build_heartbeat_payload=self.heartbeat_body,
             send_heartbeat=lambda body, *, scoped_deadline: self.events.append("heartbeat"),
             collect_and_send_observation=self.observation)
-        authority = ScopeTimeAuthority(digest(self.scope), "unit-window", self.scope["node_id"],
+        authority = ScopeTimeAuthority(digest(self.scope), str(uuid4()), self.scope["node_id"],
             self.scope["tenant_id"], self.scope["access_id"], self.stamp(-60), self.stamp(900),
             self.stamp(890), self.stamp(870), 1.0, 0.1, 4, 1, 2)
         origin = self.clock
@@ -109,8 +113,26 @@ class OwnerHookFixture:
         s.device = self
         s.scope = deepcopy(self.scope)
         s.window = {k: getattr(authority, k) for k in ("scope_id", "node_id", "access_id", "not_before", "not_after")}
-        s.window.update(purpose="inventory", command_binding_sha256=digest({}), identity_receipt_sha256=digest(None),
-                        owner_birth={"pid": os.getpid()}, panel_birth={"test": 1}, source_sha256="b" * 64)
+        self.birth = {"pid": os.getpid(), "boot_id": str(uuid4()), "start_ticks": "42"}
+        s.window.update(schema="wm-stock-window/1", scope_sha256=digest(self.scope), purpose="inventory",
+                        command_binding_sha256=digest({}), identity_receipt_sha256=digest(None),
+                        owner_birth=dict(self.birth), panel_birth=dict(self.birth, pid=10),
+                        baseline_core_birth=dict(self.birth, pid=11), operations=list(stock_cold_start._OPERATIONS),
+                        excluded_writers=list(stock_cold_start._EXCLUDES), protective_actions=stock_cold_start._PROTECTIVE,
+                        core_path="/unit/core", config_path="/unit/config", expected_input_path="/unit/input")
+        for key in ("panel_binary", "core_binary", "template", "outbound_test_url", "expected_effective",
+                    "source", "isolation_reference", "existing_rights_reference"):
+            s.window[key + "_sha256"] = digest(key)
+        here = dict(nodeId=authority.node_id, routeId=self.scope["route_id"], exitIds=list(self.scope["exit_ids"]),
+                    nodeVersion=self.scope["node_version"], configSha256=digest(self.config),
+                    publicName=self.scope["public_name"], credentialId="unit_credential")
+        other = dict(here, nodeId="other_node", credentialId="other_credential")
+        self.saas_scope = dict(schemaVersion=1, scopeId=authority.scope_id, tenantId=authority.tenant_id,
+                               accessId=authority.access_id, notBefore=authority.not_before, notAfter=authority.not_after,
+                               periodStartsAt=self.stamp(-600), periodExpiresAt=self.stamp(1800),
+                               deviceLimit=1, legacyRevision=3,
+                               primary=here if stage == "A_DENY" else other,
+                               secondary=other if stage == "A_DENY" else here)
         s._expected_identity_sha = None
         s._inventory_active_probe, s._inventory_probe_history = None, ()
         s.phase, s.closed = "HELD_VERIFIED", False
@@ -123,7 +145,7 @@ class OwnerHookFixture:
         s.journal.touch()
         self.data[s.journal] = {"phase": "HELD_VERIFIED"}
         s.current = mock.Mock(return_value=s.expected[0])
-        reader = s._inventory_reader = SimpleNamespace(state="RUNNING", owner=mock.Mock(), requests=[],
+        reader = s._inventory_reader = SimpleNamespace(state="READY", owner=mock.Mock(), requests=[],
             _active=None, _pending=None, _generation=1, suspended_request=None, quarantine=mock.Mock(),
             thread=SimpleNamespace(is_alive=lambda: reader.state != "OWNER_STOPPED"),
             _stopped=SimpleNamespace(is_set=lambda: reader.state == "OWNER_STOPPED"),
@@ -140,16 +162,37 @@ class OwnerHookFixture:
         self.stack.enter_context(mock.patch.object(inventory_handback, "OwnerIO", SyntheticJournal))
         self.stack.enter_context(mock.patch.object(one_access_probes, "collect_health_stock", side_effect=self.probe))
         self.stack.enter_context(mock.patch.object(node_agent, "run_json_command", return_value={"unit": "ABI"}))
+        self.stack.enter_context(mock.patch.object(one_access_owner, "birth", return_value=(dict(self.birth), 0)))
+        def private_read(path):
+            if path == self.journal / "execution.json":
+                return self.read(path)
+            return json.loads(path.read_text(encoding="utf-8"))
+        self.stack.enter_context(mock.patch.object(one_access_owner, "read_json", side_effect=private_read))
+        self.stack.enter_context(mock.patch.object(one_access_owner, "write_json",
+            side_effect=lambda path, value: path.write_text(json.dumps(value), encoding="utf-8")))
+        def launch(owner, request, output):
+            return self.launch(owner, request, output)
+        self.stack.enter_context(mock.patch.object(one_access_owner.InitialOwner, "_launch", new=launch))
         if initialize:
             # Trust boundary is test-only. Production refuses this incomplete path.
             self.executor._deadline_gate = self.synthetic_boundary
             self.arm()
 
     def synthetic_boundary(self, *, command_deadline=None):
-        self.executor._phase_deadline(command_deadline).check()
+        deadline = self.executor._phase_deadline(command_deadline)
+        self.transport.assert_scoped_deadline_supported(deadline)
+
+    def retain(self, pin, *, scoped_deadline):
+        self.case.assertIs(scoped_deadline, self.executor._command_lease[0])
+        self.case.assertEqual(pin["lease_sha256"], digest(self.lease_copy))
+        self.case.assertFalse(hasattr(self, "held_pin"))
+        self.held_pin = deepcopy(pin)
+        return digest(self.held_pin)
 
     def arm(self):
-        self.case.assertEqual(self.executor._prepare_inventory_owner(self.session), {"state":"INVENTORY_OWNER_PREPARED"})
+        self.executor.bind_initial_owner(self.session, saas_scope=self.saas_scope, retain_pin=self.retain)
+        self.case.assertEqual(self.executor._prepare_inventory_owner(self.session),
+                              {"state":"INVENTORY_OWNER_PREPARED"})
         self.case.assertEqual(self.executor.refresh_initial_inventory(), {"state":"INITIAL_READINESS_ACCEPTED"})
         self.case.assertEqual(self.events, ["lock", "unlock", "lock", "probe", "heartbeat", "readiness", "unlock"])
         self.case.assertEqual(self.transport.api_json.call_count, 1)
@@ -167,7 +210,7 @@ class OwnerHookFixture:
         command_id = "command_enabled" if enabled else "command_preparation"
         payload = {"access_id": self.scope["access_id"], "placement_id": "legacy:" + self.scope["access_id"] if stage == "A_DENY" else "placement_fixture",
             "generation": 1, "entitlement_revision": 5, "plan_hash": "a" * 64, "command_id": command_id,
-            "desired_version": version, "enabled": enabled, "expires_at": "2099-01-01T00:00:00.000Z",
+            "desired_version": version, "enabled": enabled, "expires_at": self.stamp(1800),
             "device_limit": 1, "quota_bytes": "0", "traffic_budget": None, "quota_protocol_version": 2}
         self.command = {"command_id": command_id, "type": "access.provision" if enabled else "access.update_entitlements",
             "schema_version": 3, "target_node_id": self.scope["node_id"], "tenant_id": self.scope["tenant_id"],
@@ -213,6 +256,7 @@ class OwnerHookFixture:
             self.case.assertEqual(body, {**self.proof,"check_sha256":digest(self.checked)})
             self.case.assertEqual(self.data[self.journal / "execution.json"]["phase"], "LEASE_UNKNOWN")
             if self.loss == op: raise RuntimeError("unit lost lease")
+            self.lease_copy = deepcopy(self.command)
             return deepcopy(self.command)
         if op == "started":
             self.case.assertEqual(body, {"attempt":1})
@@ -220,7 +264,10 @@ class OwnerHookFixture:
             return None
         if op == "materialize":
             self.events.append("material")
-            return {"accepted":True}
+            self.material = deepcopy(body)
+            self.material_journal = deepcopy(self.data[self.journal / "execution.json"])
+            if self.loss == op: raise RuntimeError("unit lost material reply")
+            return {"accepted":True, "already_processed":False}
         if op == "readiness":
             self.events.append("readiness")
             self.case.assertEqual(self.data[self.journal / "readiness.json"]["phase"], "UNKNOWN")
@@ -242,13 +289,19 @@ class OwnerHookFixture:
             return None
         raise AssertionError("unexpected wire operation")
 
-    def runtime(self, kind, payload, *, scoped_deadline):
+    def runtime(self, kind, payload, *, scoped_deadline, initial_owner):
         self.case.assertIs(scoped_deadline, self.executor._command_lease[0])
         scoped_deadline.assert_runtime_payload(payload)
         self.events.append("runtime")
         self.case.assertIsNone(self.executor._last_stock_probe)
         self.case.assertIsNone(self.executor._stock_probe_session)
-        return {"unit":"material"}
+        return node_agent.NodeAgent.execute_access_runtime(self.agent, kind, payload,
+            scoped_deadline=scoped_deadline, initial_owner=initial_owner)
+
+    def launch(self, owner, request, output):
+        from one_access_child import produce
+        produce(request, output, self.root)
+        return SimpleNamespace(pid=1234, returncode=0, wait=lambda *, timeout: 0)
 
     def owner(self, *, scoped_deadline):
         self.events.append("owner")

@@ -486,6 +486,8 @@ class StockColdSession:
 
     def checkpoint(self,command_binding,identity_sha256):
         self._native_observer_access()
+        holder=getattr(self,"_held_inventory",None)
+        if holder is not None:holder.before_checkpoint(self)
         receipt=self._facts(command_binding,identity_sha256,"HELD_VERIFIED")
         journal={"schema":SCHEMA,"scope_sha256":digest(self.scope),"window_sha256":window_pin(self.window),
             "window_manifest_sha256":digest(self.window),"phase":"HELD_VERIFIED","facts_sha256":digest(receipt)}
@@ -495,6 +497,7 @@ class StockColdSession:
         write_json(self.root/"held-receipt.json",receipt)
         self.phase="HELD_VERIFIED"
         self.current()
+        if holder is not None:holder.after_checkpoint(self,receipt)
         return receipt
 
     def finish(self,command_binding,identity_sha256):

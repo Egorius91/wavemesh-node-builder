@@ -100,9 +100,12 @@ def assert_no_pending_node_transaction(root: Path) -> list[Path]:
 
 
 @contextmanager
-def access_lock(state_root: Path, access_id: str):
+def access_lock(state_root: Path, access_id: str, *, initial=None):
     """Serialize executors; process death releases the operating-system lock."""
-    state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if initial is None:
+        state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    else:
+        initial.timeout()
     if state_root.is_symlink():
         raise ProvisionError("Access state root is unsafe")
     path = state_root / f"{access_id}.lock"
@@ -281,7 +284,7 @@ def quiesce_placement_panel(config: dict[str, Any]) -> None:
     after persisting their disables; completed non-budgeted commands do not.
     Caller holds the Node/access locks; any failure retains the incomplete fence.
     """
-    if os.name != "posix":
+    if _EMPTY_B in config or os.name != "posix":
         raise ProvisionError("Placement uncertainty requires native service reconciliation")
     properties = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "InvocationID",
                   "KillMode", "SendSIGKILL", "NeedDaemonReload", "Job", "ControlGroup", "Type",
@@ -357,7 +360,11 @@ def fenced_access(operation: str):
             access_id = safe_id(request_value.get("access_id"), "access_id")
             version = integer(request_value.get("desired_version"), 1, 2_147_483_647)
             binding = placement_binding(request_value)
-            with access_lock(state_root, access_id):
+            initial = config.get(_EMPTY_B)
+            options = {"initial": initial} if initial is not None else {}
+            with access_lock(state_root, access_id, **options):
+                if initial is not None:
+                    initial.check_empty()
                 fence_path = state_root / f"{access_id}.fence"
                 fence = load_private_state(fence_path)
                 highest = 0
@@ -370,6 +377,8 @@ def fenced_access(operation: str):
                     if path.name != f"{access_id}.{candidate}.json":
                         raise ProvisionError("Durable access state filename is invalid")
                     highest = max(highest, candidate)
+                if initial is not None and (highest or fence is not None):
+                    raise ProvisionError("Initial secondary has prior state")
                 if fence is not None:
                     # A V2 fence deliberately has no legacy payload_hash. The
                     # actual pre-placement executable requires that field and
@@ -499,7 +508,10 @@ def fenced_access(operation: str):
                             history_complete = fence["quota_history_complete"] if (fence or {}).get("schema_version") == 3 else fence is not None or highest == 0
                             if not enabled and binding["traffic_budget"] is not None and binding["traffic_budget"]["epoch_id"] not in previous_epochs:
                                 history_complete = False
-                        atomic_json(fence_path, {"access_id": access_id, "version": version, hash_key: digest,
+                        if initial is not None:
+                            # The same first inventory as disable_placement, before the first local effect.
+                            assert_placement_inventory(PanelClient(config), access_id, {})
+                        placement_write(config, fence_path, {"access_id": access_id, "version": version, hash_key: digest,
                                                 **(binding or {}), **({"execution_complete": False} if binding is not None else {}),
                                                 **({"quota_epochs": epochs, "quota_counters": (fence or {}).get("quota_counters", []),
                                                     "quota_history_complete": history_complete,
@@ -540,7 +552,7 @@ def fenced_access(operation: str):
                     if binding["schema_version"] == 3:
                         result.update(quota_protocol_version=2, traffic_budget=binding["traffic_budget"], traffic_counters=counters,
                                       quota_history_complete=completed["quota_history_complete"])
-                        atomic_json(fence_path, {**completed, "execution_complete": True, "quota_material": result,
+                        placement_write(config, fence_path, {**completed, "execution_complete": True, "quota_material": result,
                             "quota_material_hash": hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()})
                 return result
         return execute
@@ -549,6 +561,13 @@ def fenced_access(operation: str):
 
 # Private per-invocation context. JSON config cannot select this mode.
 _SYNC = object()
+_EMPTY_B = object()
+
+
+def placement_write(config, path, value):
+    if _EMPTY_B in config:
+        return config[_EMPTY_B].write(path, value, atomic_json)
+    return atomic_json(path, value)
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -718,8 +737,11 @@ class PanelClient:
         self.token = token
         self.timeout = timeout
         self.sync = config.get(_SYNC)
+        self.empty_secondary = config.get(_EMPTY_B)
 
     def call(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.empty_secondary is not None:
+            return self.empty_secondary.inventory(self, method, path, payload)
         try:
             return self._call(method, path, payload)
         except Exception:
@@ -992,7 +1014,13 @@ def disable_placement(request_value: dict[str, Any], config: dict[str, Any], sta
     version = integer(request_value.get("desired_version"), 1, 2_147_483_647)
     states = retained_access_states(state_root, access_id, version)
     panel = PanelClient(config)
-    assert_placement_inventory(panel, access_id, states)
+    if _EMPTY_B in config:
+        initial = config[_EMPTY_B]
+        initial.check_empty()
+        if states or initial.reads != 1 or initial.commits != 1:
+            raise ProvisionError("Initial secondary inventory is not empty")
+    else:
+        assert_placement_inventory(panel, access_id, states)
     existing = {}
     # Validate all identities before the first mutation. Unknown or foreign
     # material is not permission to disable someone else's client.
@@ -1453,7 +1481,7 @@ def record_quota_counters(value: dict[str, Any], config: dict[str, Any], state_r
         epochs[key] = {**epoch, **counter, "terminal": epoch["terminal"] or value["enabled"] is False}
     if _SYNC in config:
         config[_SYNC].require_reads()
-    atomic_json(path, {**fence, "quota_epochs": epochs, "quota_counters": [counters[key] for key in sorted(counters)]})
+    placement_write(config, path, {**fence, "quota_epochs": epochs, "quota_counters": [counters[key] for key in sorted(counters)]})
     if value["enabled"] is True and value.get("traffic_budget") is not None:
         epoch = epochs[value["traffic_budget"]["epoch_id"]]
         if quota_bytes(epoch["up_bytes"]) + quota_bytes(epoch["down_bytes"]) >= placement_quota_limit(value):
@@ -1514,8 +1542,11 @@ def sync_directory(path: Path) -> None:
             os.close(descriptor)
 
 
-def atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+def atomic_json(path: Path, value: dict[str, Any], *, check=None) -> None:
+    if check is not None:
+        check()
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -1524,6 +1555,8 @@ def atomic_json(path: Path, value: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(name, 0o600)
+        if check is not None:
+            check()
         os.replace(name, path)
         sync_directory(path.parent)
     finally:
@@ -1574,20 +1607,31 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cleanup-previous", action="store_true")
     parser.add_argument("--require-local-vless-sync", action="store_true")
+    parser.add_argument("--require-empty-secondary", action="store_true")
     args = parser.parse_args()
+    if args.require_empty_secondary and args.capabilities:
+        return 1
     if args.capabilities:
         print(json.dumps({"access_command_schemas": [1, 2, 3], "placement_fence": 5, "disable_absent": True,
                           "unknown_effect_barrier": 1, "traffic_budget": 1, "counter_observations": 1,
                           "quota_protocol_version": 2}))
         return 0
     try:
+        initial = None
+        if args.require_empty_secondary:
+            from initial_empty import EmptySecondary
+            initial = EmptySecondary(args)
         # Lock order: node, then access. Hold through configuration read, panel
         # read/write/readback and durable output, including replacement cleanup.
         with node_mutation_lock():
             for directory in assert_no_pending_node_transaction(args.config.parent / "transactions"):
                 sync_directory(directory)
-            command = json.loads(args.request.read_text(encoding="utf-8"))
-            config = json.loads(args.config.read_text(encoding="utf-8"))
+            opts = {"object_pairs_hook": strict_object} if initial is not None else {}
+            command = json.loads(args.request.read_text(encoding="utf-8"), **opts)
+            config = json.loads(args.config.read_text(encoding="utf-8"), **opts)
+            if initial is not None:
+                initial.bind(command, config, __file__)
+                config[_EMPTY_B] = initial
             if args.require_local_vless_sync:
                 if args.cleanup_previous or args.output is None:
                     raise ProvisionError("Invalid sync action")
@@ -1611,7 +1655,7 @@ def main() -> int:
                     raise ProvisionError("Sync result unavailable")
                 result = {"sync": challenge, "material": result,
                           "continuity": config[_SYNC].parent_continuity(config)}
-            atomic_json(args.output, result)
+            placement_write(config, args.output, result)
             print(f"access_runtime=PASS operation={operation}")
             return 0
     except Exception as exc:

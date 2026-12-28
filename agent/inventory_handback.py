@@ -194,6 +194,10 @@ class OwnerIO:
                 or r.get('config_raw_sha256')!=self.session.expected[1] or r.get('identity_sha256') is not None
                 or r.get('external_window_released') is not False):
             raise DeadlineStop('INVENTORY_OWNER_HELD_PAIR')
+        from held_inventory import HeldInventory
+        holder=getattr(self.session,'_held_inventory',None)
+        if type(holder) is not HeldInventory:raise DeadlineStop('INVENTORY_ORIGINAL_HOLDER_REQUIRED')
+        holder.match(self,r)
         return cold,journal,receipt
 
     def close_observers(self):
@@ -231,11 +235,15 @@ class LocalInventoryTerminal:
         self.io=io;self.receipt=deepcopy(receipt);self.pair=deepcopy(pair)
         self.consumed=False;self.parent=io.deadline;self.pin=timing_pin(io.deadline)
         self.generation=io.reader._generation
+        self.receipt_pin=digest(self.receipt)
         self.resource_pin=tuple((r,id(r),r['fd'],r['kind'],r['state'],r['closing']) for r in io.reader.resources)
 
-    def consume(self,executor):
-        io=self.io;io.check()
-        if (self.consumed or executor is not io.executor or timing_pin(self.parent)!=self.pin
+    def verify_closed(self):
+        # Also usable after consume clears the session descriptors. At that
+        # point io.check() correctly rejects a new live observer operation.
+        io=self.io
+        if (self is not io.terminal or self is not io.executor._inventory_terminal
+                or digest(self.receipt)!=self.receipt_pin or timing_pin(self.parent)!=self.pin
                 or io.reader.thread.is_alive() or io.reader.state!='OWNER_STOPPED'
                 or not io.reader._stopped.is_set() or io.reader._active is not None or io.reader._pending is not None
                 or io.reader._generation!=self.generation
@@ -244,6 +252,11 @@ class LocalInventoryTerminal:
                 or any(not q.terminal or not q.consumed or q.error is not None for q in io.reader.requests)
                 or io.pre_join_pair!=self.pair or io.receipt!=self.receipt):
             raise DeadlineStop('INVENTORY_OWNER_TERMINAL_BINDING')
+
+    def consume(self,executor):
+        io=self.io;io.check()
+        if self.consumed or executor is not io.executor:raise DeadlineStop('INVENTORY_OWNER_TERMINAL_BINDING')
+        self.verify_closed()
         self.consumed=True
         s=io.session
         s.closed=True;s.phase='CLOSED_VERIFIED'

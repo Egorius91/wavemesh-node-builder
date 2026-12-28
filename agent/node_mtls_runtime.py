@@ -318,7 +318,12 @@ class NodeMtlsRuntime:
             raise MtlsRuntimeError("mTLS transport is disabled")
         timing = {} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}
         active = self.state.active_identity(self._expected_identity_uri(), **timing)
+        if scoped_deadline is not None:
+            from scoped_identity import current
+            current(scoped_deadline, runtime=self, active=active)
         if active is None or parse_certificate_expiry(active, **timing) <= datetime.now(timezone.utc):
+            if scoped_deadline is not None:
+                scoped_deadline.mark_unknown()
             raise MtlsRuntimeError("Active mTLS identity is unavailable")
         observation = {"heartbeat_receipt": heartbeat_receipt} if heartbeat_receipt is not None else {}
         if scoped_deadline is not None: observation["scoped_deadline"] = scoped_deadline
@@ -330,6 +335,10 @@ class NodeMtlsRuntime:
             headers=headers,
             **observation,
         )
+        if scoped_deadline is not None:
+            # No unscoped lifecycle or retry-state writes during the held window.
+            current(scoped_deadline, runtime=self, active=active)
+            return response
         heartbeat_path = f"internal/v1/nodes/{self.config.node_id}/heartbeat"
         if (
             method.upper() == "POST"

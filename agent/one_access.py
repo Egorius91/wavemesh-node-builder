@@ -41,6 +41,7 @@ class OneAccessExecutor:
     def __init__(self, agent: NodeAgent, scope: dict, journal_root: Path, *, scoped_deadline=None):
         self.agent, self.scope, self.root = agent, parse_scope(scope), journal_root
         self.scoped_deadline = scoped_deadline
+        self._initial_owner = None
         self._command_active = False
         self._command_lease = None
         self._retained_stock_probe_sessions = ()
@@ -71,7 +72,8 @@ class OneAccessExecutor:
         self.scoped_deadline.check()
         # Gate BEFORE journal/LEASE: stock HTTP has no audited absolute deadline.
         self.agent.mtls_runtime.assert_scoped_deadline_supported(self._phase_deadline(command_deadline))
-        # Health/cold/profile owning calls still need the same audited deadline ABI.
+        # A local process binding is necessary, never native admission. Keep
+        # the original pre-journal refusal for unaudited identity/health/cold/profile.
         raise DeadlineStop("DEADLINE_FULL_SCOPED_CHAIN_REQUIRED")
 
     @staticmethod
@@ -146,11 +148,47 @@ class OneAccessExecutor:
         self._last_heartbeat_lease=None
         self._stock_probe_consumed=True
 
-    def _prepare_inventory_owner(self,session):
-        self._deadline_gate()
+    def bind_initial_owner(self, session, *, saas_scope, retain_pin):
+        # Trusted in-process inputs only. Never read a deadline or grant from
+        # CLI, disk history or the command. Do not construct a fresh clock.
+        from one_access_owner import InitialOwner
+        from scoped_deadline import ScopedDeadline, DeadlineStop
+        if type(self.scoped_deadline) is not ScopedDeadline:
+            raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+        try:
+            owner = InitialOwner(self, session, saas_scope, retain_pin)
+            self._initial_owner = owner
+            owner.check(self.scoped_deadline)
+        except BaseException:
+            self.scoped_deadline.mark_unknown()
+            raise
+
+    def hold_initial_mtls(self, credential, *, server_ca_sha256):
+        # Local inputs from the same admitted owner. Never a dispatch permit.
+        from scoped_identity import hold_identity
+        return hold_identity(self, credential, server_ca_sha256=server_ca_sha256)
+
+    def bind_initial_probes(self, panel_backend, *, runtime_sha256):
+        from scoped_observation import bind
+        bind(self, panel_backend, runtime_sha256)
+
+    def _prepare_inventory_owner(self, session):
         from inventory_handback import prepare_owner
-        with node_mutation_lock(self.root/".lock"):
-            return prepare_owner(self,session)
+        from one_access_owner import InitialOwner
+        self._deadline_gate()
+        owner = self._initial_owner
+        if type(owner) is not InitialOwner or owner.session is not session or owner.executor is not self:
+            raise OneAccessError("ONE_ACCESS_INITIAL_JOURNAL_OWNER_REQUIRED")
+        try:
+            owner.check(self.scoped_deadline)
+            with node_mutation_lock(self.root/".lock"):
+                owner.check(self.scoped_deadline)
+                result = prepare_owner(self, session)
+                owner.check(self.scoped_deadline)
+                return result
+        except BaseException:
+            self.scoped_deadline.mark_unknown()
+            raise
 
     def refresh_initial_inventory(self):
         # Local native-window owner only; never supplied by a command or API.
@@ -158,6 +196,7 @@ class OneAccessExecutor:
         self._require_stock_handback()
         from inventory_handback import refresh_initial
         with node_mutation_lock(self.root/".lock"):
+            self._initial_owner.check(self.scoped_deadline)
             return refresh_initial(self)
 
     def cycle(self, *, preparation_session=None):
@@ -179,6 +218,11 @@ class OneAccessExecutor:
             self._require_command_deadline(None)
         self._deadline_gate()
         try:
+            from one_access_owner import InitialOwner
+            owner = self._initial_owner
+            if type(owner) is not InitialOwner or owner.executor is not self:
+                raise OneAccessError("ONE_ACCESS_INITIAL_JOURNAL_OWNER_REQUIRED")
+            owner.check(self.scoped_deadline)
             private_directory(self.root)
             with node_mutation_lock(self.root / ".lock"):
                 current = read_json(NODE_CONFIG_PATH, private=False)
@@ -228,10 +272,15 @@ class OneAccessExecutor:
                             or not isinstance(row["payload_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["payload_sha256"])
                             for row in saved["commands"])):
                     raise OneAccessError("ONE_ACCESS_RECONCILIATION_REQUIRED")
-                def intent(phase):
+                def intent(phase, *, material_binding=None):
                     nonlocal tracked
                     if self._command_active: self._require_command_deadline(command_deadline)
+                    owner.check(command_deadline if self._command_active else self.scoped_deadline)
                     saved["phase"] = phase
+                    if phase == "MATERIAL_UNKNOWN":
+                        saved["material_binding"] = deepcopy(material_binding)
+                    else:
+                        saved.pop("material_binding", None)
                     prepared=getattr(self,"_inventory_prepared_owner",None)
                     if prepared is not None and not getattr(prepared.session,"_retired_for_runtime",False):
                         from inventory_handback import OwnerIO
@@ -246,8 +295,11 @@ class OneAccessExecutor:
                             raise OneAccessError("ONE_ACCESS_INVENTORY_JOURNAL_DRIFT")
                         write_json(path, saved)
                         tracked=(deepcopy(saved),self._inventory_journal_identity(path.lstat()))
+                        if read_json(path) != saved or self._inventory_journal_identity(path.lstat()) != tracked[1]:
+                            raise OneAccessError("ONE_ACCESS_INVENTORY_JOURNAL_DRIFT")
                     self._execution_predecessor=tracked
                     if self._command_active: self._require_command_deadline(command_deadline)
+                    owner.check(command_deadline if self._command_active else self.scoped_deadline)
                 from inventory_handback import assert_preready,OwnerIO,preready_history
                 if type(prepared) is not OwnerIO:
                     raise OneAccessError("ONE_ACCESS_INITIAL_JOURNAL_OWNER_REQUIRED")
@@ -256,7 +308,10 @@ class OneAccessExecutor:
                 if type(channel) is not InitialDispatch or saved["commands"]:
                     raise OneAccessError("ONE_ACCESS_INITIAL_JOURNAL_OWNER_REQUIRED")
                 assert_preready(self,initial_io,tracked)
+                owner.check(self.scoped_deadline)
                 stage = channel.check(self)
+                if prepared.session is not owner.session or stage != owner.stage:
+                    raise OneAccessError("ONE_ACCESS_INITIAL_STAGE_MISMATCH")
                 # The operator callback is never the source of the role.
                 preparation = stage == "B_PREPARATION"
                 if preparation and preparation_session is None:
@@ -268,14 +323,16 @@ class OneAccessExecutor:
                 assert_preready(self,OwnerIO(self,prepared.session),tracked)
                 intent("LEASE_UNKNOWN")
                 assert_preready(self,OwnerIO(self,prepared.session),tracked)
+                owner.check(self.scoped_deadline)
                 command = channel.lease(self, stage)
+                owner.check(self.scoped_deadline)
                 command_id, attempt, kind, payload = validate_access_command(command,
                     self.scope["node_id"], self.scope["tenant_id"])
                 command_deadline = self.scoped_deadline.command(command)
                 if (payload.get("schema_version") not in {2, 3} or payload["access_id"] != self.scope["access_id"]
                         or kind not in {"access.provision", "access.update_entitlements"}
                         or any(row["command_id"] == command_id for row in saved["commands"])
-                        or not self.agent.placement_runtime_ready(payload["schema_version"])):
+                        or not self.agent.placement_runtime_ready(payload["schema_version"], scoped_deadline=command_deadline)):
                     raise OneAccessError("ONE_ACCESS_COMMAND_BINDING")
                 channel.verify_before_start(self, stage, kind, payload)
                 preready_history(prepared,self,freshness=True)
@@ -283,12 +340,14 @@ class OneAccessExecutor:
                     command_deadline._end,command_deadline._root,self.scoped_deadline)
                 self._command_active=True
                 self._require_command_deadline(command_deadline)
+                owner.bind(command_deadline, payload)
                 saved["commands"].append({"command_id": command_id, "attempt": attempt,
                                           "payload_sha256": digest(payload)})
                 intent("START_UNKNOWN")
                 assert_preready(self,OwnerIO(self,prepared.session,deadline=command_deadline),tracked)
                 command_deadline.assert_runtime_payload(payload)
                 channel.confirm_start(self, command_deadline, command)
+                owner.check(command_deadline)
                 self.agent.mtls_runtime.api_json("POST", f"{self.prefix}/{command_id}/started",
                     {"attempt": attempt}, expected=(204,), scoped_deadline=command_deadline)
                 intent("RUNTIME_UNKNOWN")
@@ -297,20 +356,29 @@ class OneAccessExecutor:
                     # the original owner for handback and never infer release.
                     self._stock_probe_session = prepared.session
                 self._retain_stock_probe(command_deadline)
-                material = self.agent.execute_access_runtime(kind, payload, scoped_deadline=command_deadline)
+                material = self.agent.execute_access_runtime(kind, payload, scoped_deadline=command_deadline,
+                                                             initial_owner=owner)
                 if payload.get("schema_version") == 3 and payload.get("enabled") is True:
                     self._require_command_deadline(command_deadline)
                     self._require_stock_handback()
                     self.agent.require_scoped_enable_handback(payload, material, scoped_deadline=command_deadline)
                     self._require_command_deadline(command_deadline)
-                intent("MATERIAL_UNKNOWN")
+                intent("MATERIAL_UNKNOWN", material_binding=owner.proof)
+                owner.preserve(command_deadline, tracked)
                 material_path = (f"internal/v1/nodes/{self.scope['node_id']}/accesses/{payload['access_id']}/"
                                  f"placements/{payload['placement_id']}/materialize")
-                self.agent.mtls_runtime.api_json("POST", material_path, material, expected=(200,), scoped_deadline=command_deadline)
+                owner.verify_material(command_deadline, material, tracked)
+                ack = self.agent.mtls_runtime.api_json("POST", material_path, material, expected=(200,), scoped_deadline=command_deadline)
+                owner.verify_material(command_deadline, material, tracked)
+                if (type(ack) is not dict or ack.get("accepted") is not True
+                        or ack.get("already_processed") is not False):
+                    raise OneAccessError("ONE_ACCESS_MATERIAL_ACK_UNKNOWN")
+                owner.state = "MATERIAL_ACKNOWLEDGED"
                 if preparation:
                     intent("READINESS_UNKNOWN")
                     self._refresh_preparation_locked(preparation_session,command_deadline=command_deadline)
                 intent("RESULT_UNKNOWN")
+                owner.check(command_deadline)
                 self.agent.mtls_runtime.api_json("POST", f"{self.prefix}/{command_id}/result", {
                     "status": "succeeded", "attempt": attempt, "observed_version": payload["desired_version"],
                     "redacted_result": {"access_materialized": True},
@@ -333,6 +401,8 @@ class OneAccessExecutor:
                 return {"state": "COMMAND_ACCEPTED"}
         except BaseException:
             self._unknown_inventory_probe()
+            if self._initial_owner is not None:
+                self._initial_owner.root.mark_unknown()
             self.scoped_deadline.mark_unknown()
             raise
 
@@ -532,8 +602,21 @@ class OneAccessExecutor:
         from one_access_probes import collect_health_stock
         receipts=[]
         def collect(config):
+            if hasattr(deadline._root, "_initial_identity"):
+                from one_access_probes import ScopeProbePanel
+                from scoped_observation import require_ledger
+                ledger = require_ledger(self.agent, deadline, "OBSERVATION")
+                if ledger.work.session is not session or ledger.phase != "COLLECTING":
+                    raise OneAccessError("ONE_ACCESS_PROBE_OWNER_REQUIRED")
+                return collect_health_stock(config, self.scope, session,
+                    panel_factory=lambda cfg: ScopeProbePanel(cfg, scoped_backend=ledger.panel),
+                    receipt_sink=receipts.append, scoped_deadline=deadline)
             return collect_health_stock(config,self.scope,session,receipt_sink=receipts.append,scoped_deadline=deadline)
-        self.agent.collect_and_send_observation(one_access_probe=collect,scoped_deadline=deadline)
+        self._stock_collector, self._stock_collector_work = collect, self._inventory_probe_work
+        try:
+            self.agent.collect_and_send_observation(one_access_probe=collect,scoped_deadline=deadline)
+        finally:
+            self._stock_collector = self._stock_collector_work = None
         self._phase_deadline(command_deadline)
         state=self.agent.last_health_state
         if (len(receipts)!=1 or self.agent.runtime.get("pending_health_observation") is not None
@@ -556,6 +639,9 @@ class OneAccessExecutor:
         self._deadline_gate(command_deadline=command_deadline)
         self._require_stock_handback()
         deadline=self._phase_deadline(command_deadline)
+        if hasattr(deadline._root, "_initial_identity"):
+            from scoped_observation import require_ledger
+            require_ledger(self.agent, deadline, "READINESS").readiness()
         # Public readiness and cycle each already own executor/.lock. Never
         # reacquire that non-reentrant flock from the materialize callback.
         from node_agent import run_json_command, parse_timestamp, health_observation_identity
@@ -590,7 +676,8 @@ class OneAccessExecutor:
                 or self.agent.runtime.get("pending_health_observation") is not None
                 or self.agent.runtime.get("last_observation_version")!=self.scope["node_version"]
                 or self.agent.mtls_runtime.status().capability().get("state")!="SHADOW_ACTIVE"
-                or not self.agent.placement_runtime_ready(2) or not self.agent.placement_runtime_ready(3)):
+                or not self.agent.placement_runtime_ready(2, scoped_deadline=deadline)
+                or not self.agent.placement_runtime_ready(3, scoped_deadline=deadline)):
             raise OneAccessError("ONE_ACCESS_READINESS_NOT_CURRENT")
         if digest(read_json(NODE_CONFIG_PATH,private=False))!=self.scope["config_sha256"]:
             raise OneAccessError("ONE_ACCESS_CONFIG_PIN")

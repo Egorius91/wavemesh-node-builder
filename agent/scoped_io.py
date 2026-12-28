@@ -121,6 +121,12 @@ class AbsoluteHttpBackend:
             elif context is not None:
                 raise ValueError()
             data = self._request(req, target, origin, role)
+            guard = None
+            if role == "api-mtls" and hasattr(budget._root, "_initial_identity"):
+                from scoped_identity import current
+                def guard():
+                    current(budget, backend=self, context=context)
+                guard()
             operation.timeout()
             sock = self._socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_STREAM)
             sock.setblocking(False)
@@ -135,14 +141,17 @@ class AbsoluteHttpBackend:
                 code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 operation.timeout()
             if origin[0] == "https":
+                if guard:
+                    guard()
+                    operation.timeout()
                 sock = context.wrap_socket(sock, server_hostname=origin[1], do_handshake_on_connect=False,
                                            suppress_ragged_eofs=False)
                 sock.setblocking(False)
-                self._call(sock, sock.do_handshake, operation)
+                self._call(sock, sock.do_handshake, operation, guard)
                 if sock.selected_alpn_protocol() not in (None, "http/1.1"): raise ValueError()
             offset = 0
             while offset < len(data):
-                count = self._call(sock, lambda: sock.send(memoryview(data)[offset:offset+65536]), operation)
+                count = self._call(sock, lambda: sock.send(memoryview(data)[offset:offset+65536]), operation, guard)
                 if not isinstance(count, int) or count <= 0 or count > len(data)-offset: raise ValueError()
                 offset += count
             status, headers, body = self._response(sock, operation, API_BODY_LIMIT if role == "api-mtls" else BODY_LIMIT)
@@ -170,8 +179,10 @@ class AbsoluteHttpBackend:
             if (ready[0] if reading else ready[1]): return
             # Spurious/early empty select consumes the same fixed deadline.
 
-    def _call(self, sock, function, operation):
+    def _call(self, sock, function, operation, guard=None):
         while True:
+            if guard:
+                guard()
             operation.timeout()
             try: result = function()
             except ssl.SSLWantReadError: self._wait(sock, True, operation); continue
