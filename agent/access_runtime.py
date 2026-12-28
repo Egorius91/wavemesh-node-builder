@@ -100,9 +100,12 @@ def assert_no_pending_node_transaction(root: Path) -> list[Path]:
 
 
 @contextmanager
-def access_lock(state_root: Path, access_id: str):
+def access_lock(state_root: Path, access_id: str, *, initial=None):
     """Serialize executors; process death releases the operating-system lock."""
-    state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if initial is None:
+        state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    else:
+        initial.timeout()
     if state_root.is_symlink():
         raise ProvisionError("Access state root is unsafe")
     path = state_root / f"{access_id}.lock"
@@ -281,7 +284,7 @@ def quiesce_placement_panel(config: dict[str, Any]) -> None:
     after persisting their disables; completed non-budgeted commands do not.
     Caller holds the Node/access locks; any failure retains the incomplete fence.
     """
-    if os.name != "posix":
+    if _EMPTY_B in config or os.name != "posix":
         raise ProvisionError("Placement uncertainty requires native service reconciliation")
     properties = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "InvocationID",
                   "KillMode", "SendSIGKILL", "NeedDaemonReload", "Job", "ControlGroup", "Type",
@@ -297,8 +300,8 @@ def quiesce_placement_panel(config: dict[str, Any]) -> None:
             raise ProvisionError("Placement service reconciliation failed")
         return result.stdout
 
-    def unit():
-        raw = run(["show", "x-ui.service", "--no-pager", "--property=" + ",".join(properties)], 10)
+    def unit(timeout=10):
+        raw = run(["show", "x-ui.service", "--no-pager", "--property=" + ",".join(properties)], timeout)
         values = {}
         if len(raw) > 32768:
             raise ProvisionError("Placement service state is invalid")
@@ -332,10 +335,19 @@ def quiesce_placement_panel(config: dict[str, Any]) -> None:
     while True:
         try:
             ready = panel.call("GET", "/panel/api/clients/list")
-            if ready.get("success") is True and isinstance(ready.get("obj"), list):
-                return
         except ProvisionError:
-            pass
+            ready = None
+        if ready is not None and ready.get("success") is True and isinstance(ready.get("obj"), list):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProvisionError("Placement service did not become ready after reconciliation")
+            final = unit(min(10, remaining))
+            if (final["ActiveState"] != "active" or final["SubState"] != "running"
+                    or final["InvocationID"] != after["InvocationID"] or final["MainPID"] != after["MainPID"]):
+                raise ProvisionError("Placement service changed during readiness")
+            if time.monotonic() >= deadline:
+                raise ProvisionError("Placement service did not become ready after reconciliation")
+            return
         if time.monotonic() >= deadline:
             raise ProvisionError("Placement service did not become ready after reconciliation")
         time.sleep(0.1)
@@ -348,7 +360,11 @@ def fenced_access(operation: str):
             access_id = safe_id(request_value.get("access_id"), "access_id")
             version = integer(request_value.get("desired_version"), 1, 2_147_483_647)
             binding = placement_binding(request_value)
-            with access_lock(state_root, access_id):
+            initial = config.get(_EMPTY_B)
+            options = {"initial": initial} if initial is not None else {}
+            with access_lock(state_root, access_id, **options):
+                if initial is not None:
+                    initial.check_empty()
                 fence_path = state_root / f"{access_id}.fence"
                 fence = load_private_state(fence_path)
                 highest = 0
@@ -361,6 +377,8 @@ def fenced_access(operation: str):
                     if path.name != f"{access_id}.{candidate}.json":
                         raise ProvisionError("Durable access state filename is invalid")
                     highest = max(highest, candidate)
+                if initial is not None and (highest or fence is not None):
+                    raise ProvisionError("Initial secondary has prior state")
                 if fence is not None:
                     # A V2 fence deliberately has no legacy payload_hash. The
                     # actual pre-placement executable requires that field and
@@ -411,7 +429,33 @@ def fenced_access(operation: str):
                     raise ProvisionError("Placement quota history is missing")
                 if version < highest:
                     raise ProvisionError("Access command version is stale")
+                if (binding is not None and binding["schema_version"] == 3 and operation != "cleanup"
+                        and request_value.get("enabled") is True and (fence or {}).get("schema_version") == 3
+                        and fence.get("execution_complete") is True and fence.get("quota_material") is None):
+                    # A historical split terminal write is not completion evidence.
+                    # Do not infer success or restart/re-enable from that state.
+                    raise ProvisionError("Completed placement receipt requires reconciliation")
                 uncertain = binding is not None and highest > 0 and (not fence or fence.get("version") != highest or fence.get("execution_complete") is not True)
+                if _SYNC in config:
+                    prior = (fence or {}).get("quota_material")
+                    if (uncertain or version <= highest or not isinstance(prior, dict)
+                            or prior.get("enabled") is not False or prior.get("schema_version") != 3
+                            or prior.get("command_id") != fence.get("command_id")
+                            or prior.get("desired_version") != highest
+                            or prior.get("placement_id") != request_value.get("placement_id")
+                            or prior.get("generation") != request_value.get("generation")):
+                        raise ProvisionError("Sync requires confirmed prior denial")
+                    # The POST proof covers one exact email. Do not start a new
+                    # fence or create identity files when accounting would later
+                    # require a foreign client's unbound GET.
+                    retained = retained_access_states(state_root, access_id, version)
+                    target = (retained.get(f"wm_{access_id[:48]}_{version}") or {}).get("panel_email") if config[_SYNC].create else None
+                    if config[_SYNC].create and target is None:
+                        target = f"wm_{access_id[:48]}_{version}"
+                    if not config[_SYNC].create:
+                        current = load_private_state(state_root / f"{access_id}.{version}.json")
+                        target = (current or latest_previous_state(state_root, access_id, version))["panel_email"]
+                    config[_SYNC].bind_retained(retained, target)
                 if operation == "cleanup" and binding is not None and version != highest:
                     raise ProvisionError("Placement cleanup must own the current command")
                 if operation != "cleanup" or binding is not None:
@@ -446,6 +490,9 @@ def fenced_access(operation: str):
                     if version == highest:
                         if fence is None or fence.get("version") != version or fence.get(hash_key) != digest:
                             raise ProvisionError("Access command replay cannot be verified")
+                        if (binding is not None and binding["schema_version"] == 3 and operation != "cleanup"
+                                and fence.get("execution_complete") is True and fence.get("quota_material") is None):
+                            raise ProvisionError("Completed placement receipt requires reconciliation")
                         if (binding is not None and binding["schema_version"] == 3 and operation != "cleanup" and
                                 fence.get("execution_complete") is True and fence.get("quota_material") is not None):
                             # A durable applied receipt is not a live observation.
@@ -461,7 +508,10 @@ def fenced_access(operation: str):
                             history_complete = fence["quota_history_complete"] if (fence or {}).get("schema_version") == 3 else fence is not None or highest == 0
                             if not enabled and binding["traffic_budget"] is not None and binding["traffic_budget"]["epoch_id"] not in previous_epochs:
                                 history_complete = False
-                        atomic_json(fence_path, {"access_id": access_id, "version": version, hash_key: digest,
+                        if initial is not None:
+                            # The same first inventory as disable_placement, before the first local effect.
+                            assert_placement_inventory(PanelClient(config), access_id, {})
+                        placement_write(config, fence_path, {"access_id": access_id, "version": version, hash_key: digest,
                                                 **(binding or {}), **({"execution_complete": False} if binding is not None else {}),
                                                 **({"quota_epochs": epochs, "quota_counters": (fence or {}).get("quota_counters", []),
                                                     "quota_history_complete": history_complete,
@@ -471,6 +521,8 @@ def fenced_access(operation: str):
                 if uncertain:
                     quiesce_placement_panel(config)
                 result = function(request_value, config, state_root)
+                if _SYNC in config and not config[_SYNC].ack:
+                    raise ProvisionError("Missing live sync acknowledgement")
                 counters = []
                 if binding is not None and binding["schema_version"] == 3 and operation != "cleanup":
                     if request_value["enabled"] is False and result.get("disabled_identity_count", 0) > 0:
@@ -480,13 +532,16 @@ def fenced_access(operation: str):
                         # acceptance or a subsequent profile can be enabled.
                         quiesce_placement_panel(config)
                     counters = record_quota_counters(request_value, config, state_root)
+                if _SYNC in config:
+                    config[_SYNC].require_reads()
                 if binding is not None:
                     # Persist terminal local execution before publishing output.
                     # A lost master response can replay without restarting 3X-UI.
                     completed = load_private_state(fence_path)
                     if completed is None:
                         raise ProvisionError("Placement execution fence disappeared")
-                    atomic_json(fence_path, {**completed, "execution_complete": True})
+                    if binding["schema_version"] != 3 or operation == "cleanup":
+                        atomic_json(fence_path, {**completed, "execution_complete": True})
                 if binding is not None and operation != "cleanup":
                     # The authenticated Agent checks these against its envelope;
                     # an old runtime which ignored v2 cannot produce this proof.
@@ -497,11 +552,177 @@ def fenced_access(operation: str):
                     if binding["schema_version"] == 3:
                         result.update(quota_protocol_version=2, traffic_budget=binding["traffic_budget"], traffic_counters=counters,
                                       quota_history_complete=completed["quota_history_complete"])
-                        atomic_json(fence_path, {**completed, "execution_complete": True, "quota_material": result,
+                        placement_write(config, fence_path, {**completed, "execution_complete": True, "quota_material": result,
                             "quota_material_hash": hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()})
                 return result
         return execute
     return decorate
+
+
+# Private per-invocation context. JSON config cannot select this mode.
+_SYNC = object()
+_EMPTY_B = object()
+
+
+def placement_write(config, path, value):
+    if _EMPTY_B in config:
+        return config[_EMPTY_B].write(path, value, atomic_json)
+    return atomic_json(path, value)
+
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise ProvisionError("Panel redirect refused")
+
+
+def strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ProvisionError("Duplicate response member")
+        result[key] = value
+    return result
+
+
+class SyncEnable:
+    def __init__(self, challenge, command):
+        if (not isinstance(challenge, dict) or set(challenge) != {"nonce", "command_id"}
+                or challenge.get("command_id") != command["command_id"]
+                or not isinstance(challenge.get("nonce"), str)
+                or not re.fullmatch("[0-9a-f]{32}", challenge["nonce"])
+                or command.get("operation") not in {"access.provision", "access.update_entitlements"}
+                or command.get("schema_version") != 3 or command.get("enabled") is not True
+                or command.get("traffic_budget") is not None or command.get("quota_bytes") != "0"):
+            raise ProvisionError("Sync enable binding invalid")
+        self.challenge = challenge
+        self.create = command["operation"] == "access.provision"
+        self.ids = None
+        self.sent = self.ack = False
+        self.failed = False
+        self.email = self.token = self.expected_email = None
+        self.read_nonces = set()
+        self.read_count = 0
+
+    def bind_retained(self, states, target):
+        if (not isinstance(target, str) or not target or set(states) - {target}
+                or self.expected_email not in (None, target)):
+            raise ProvisionError("Sync retained identities are not bound")
+        self.expected_email = target
+
+    def require_live(self):
+        if self.failed:
+            raise ProvisionError("Sync outcome requires reconciliation")
+
+    def require_reads(self):
+        self.require_live()
+        if not self.ack or self.token is None or self.read_count < 1:
+            raise ProvisionError("Sync client continuity unavailable")
+
+    def parent_continuity(self, config):
+        """Transient handoff of the existing #265 slot, never a release receipt."""
+        self.require_reads()
+        return {"token": self.token, "inbound_ids": list(self.ids),
+                "used_read_nonces": sorted(self.read_nonces),
+                "config_sha256": sync_config_digest(config)}
+
+    def read_headers(self, method, path):
+        self.require_live()
+        if not self.sent:
+            return None
+        if not self.ack or not self.token:
+            raise ProvisionError("Sync POST outcome unknown")
+        prefixes = ("/panel/api/clients/get/", "/panel/api/clients/traffic/")
+        if method != "GET" or not path.startswith(prefixes):
+            return None
+        if path not in tuple(prefix + parse.quote(self.email, safe="") for prefix in prefixes):
+            raise ProvisionError("Sync read identity mismatch")
+        nonce = secrets.token_hex(16)
+        if nonce in self.read_nonces:
+            raise ProvisionError("Sync read nonce reused")
+        self.read_nonces.add(nonce)
+        return {"X-WaveMesh-Client-Continuity": self.token, "X-WaveMesh-Client-Read-Nonce": nonce}
+
+    def confirm_read(self, headers, expected):
+        for key, value in expected.items():
+            if sync_header_values(headers, key) != [value]:
+                raise ProvisionError("Sync client continuity echo missing")
+        self.read_count += 1
+
+    def bind(self, listing, ids):
+        rows = listing.get("obj")
+        if self.ids is not None or not ids or not isinstance(rows, list):
+            raise ProvisionError("Sync inbound inventory unavailable")
+        seen = set()
+        for row in rows:
+            if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0
+                    or row["id"] in seen or type(row.get("enable")) is not bool
+                    or not isinstance(row.get("protocol"), str)):
+                raise ProvisionError("Sync inbound inventory ambiguous")
+            seen.add(row["id"])
+        self.ids = list(ids)
+
+    def check_targets(self, record, enabled):
+        client = record.get("client") if isinstance(record.get("client"), dict) else record
+        values = [obj["inboundIds"] for obj in (record, client) if "inboundIds" in obj]
+        if (not values or client.get("enable") is not enabled or any(
+                not isinstance(v, list) or any(type(i) is not int for i in v)
+                or sorted(v) != self.ids for v in values)):
+            raise ProvisionError("Sync target mismatch")
+
+    def wrap(self, method, path, payload):
+        self.require_live()
+        if self.sent or method != "POST" or not self.ids or not isinstance(payload, dict):
+            raise ProvisionError("Sync operation refused")
+        if self.create:
+            if path != "/panel/api/clients/add" or payload.get("inboundIds") != self.ids:
+                raise ProvisionError("Sync create mismatch")
+            client = payload["client"]
+        else:
+            if path != "/panel/api/clients/update/" + parse.quote(payload["email"], safe=""):
+                raise ProvisionError("Sync update mismatch")
+            client = payload
+        if (client.get("enable") is not True or not isinstance(client.get("email"), str)
+                or not client["email"] or self.expected_email not in (None, client["email"])):
+            raise ProvisionError("Sync enable required")
+        self.email = client["email"]
+        self.sent = True
+        return [{"sync": {"version": 2, "nonce": self.challenge["nonce"],
+                           "expectedInboundIds": self.ids}, "payload": payload}]
+
+    def confirm(self, value, headers):
+        obj = value.get("obj")
+        proof = obj.get("localVlessSync") if isinstance(obj, dict) else None
+        if (not self.sent or self.ack or not isinstance(proof, dict)
+                or set(proof) != {"version", "nonce", "inboundIds", "applied"}
+                or type(proof["version"]) is not int or proof["version"] != 1
+                or proof["nonce"] != self.challenge["nonce"] or proof["applied"] is not True
+                or not isinstance(proof["inboundIds"], list)
+                or any(type(i) is not int for i in proof["inboundIds"])
+                or proof["inboundIds"] != self.ids):
+            raise ProvisionError("Sync acknowledgement missing")
+        tokens = sync_header_values(headers, "X-WaveMesh-Client-Continuity")
+        if len(tokens) != 1 or not re.fullmatch("[0-9a-f]{64}", tokens[0]):
+            raise ProvisionError("Sync client continuity token missing")
+        self.token = tokens[0]
+        self.ack = True
+
+
+def sync_header_values(headers, name):
+    # HTTPMessage preserves duplicates; synthetic transports may use a mapping.
+    if headers is None:
+        return []
+    if callable(getattr(headers, "get_all", None)):
+        return list(headers.get_all(name, []))
+    values = []
+    for key, value in headers.items():
+        if key.casefold() == name.casefold():
+            values.extend(value if isinstance(value, list) else [value])
+    return values
+
+
+def sync_config_digest(config):
+    return hashlib.sha256(json.dumps({k: v for k, v in config.items() if k is not _SYNC},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()).hexdigest()
 
 
 class PanelClient:
@@ -515,8 +736,24 @@ class PanelClient:
         self.base = f"http://127.0.0.1:{port}{path.rstrip('/')}"
         self.token = token
         self.timeout = timeout
+        self.sync = config.get(_SYNC)
+        self.empty_secondary = config.get(_EMPTY_B)
 
     def call(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.empty_secondary is not None:
+            return self.empty_secondary.inventory(self, method, path, payload)
+        try:
+            return self._call(method, path, payload)
+        except Exception:
+            if self.sync is not None and self.sync.sent:
+                self.sync.failed = True
+            raise
+
+    def _call(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        read_headers = self.sync.read_headers(method, path) if self.sync is not None else None
+        mutation = self.sync is not None and method != "GET"
+        if mutation:
+            payload = self.sync.wrap(method, path, payload)
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode()
         req = request.Request(
             self.base + path,
@@ -529,16 +766,28 @@ class PanelClient:
             },
         )
         try:
-            with request.urlopen(req, timeout=self.timeout) as response:
+            if mutation:
+                req.add_header("X-WaveMesh-Local-VLESS-Sync", self.sync.challenge["nonce"])
+            for key, value in (read_headers or {}).items():
+                req.add_header(key, value)
+            send = request.urlopen if self.sync is None else request.build_opener(request.ProxyHandler({}), NoRedirect()).open
+            with send(req, timeout=self.timeout) as response:
+                if self.sync is not None and (response.status != 200 or response.geturl() != req.full_url):
+                    raise ProvisionError("Unexpected sync response")
                 raw = response.read()
+                response_headers = response.headers if self.sync is not None else None
         except (error.HTTPError, error.URLError) as exc:
             raise ProvisionError("3X-UI request failed") from exc
         try:
-            value = json.loads(raw.decode())
+            value = json.loads(raw.decode(), object_pairs_hook=strict_object if self.sync is not None else None)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ProvisionError("3X-UI returned invalid JSON") from exc
         if not isinstance(value, dict) or value.get("success") is not True:
             raise ProvisionError("3X-UI operation was rejected")
+        if mutation:
+            self.sync.confirm(value, response_headers)
+        if read_headers is not None:
+            self.sync.confirm_read(response_headers, read_headers)
         return value
 
 
@@ -590,13 +839,18 @@ def provision(request_value: dict[str, Any], config: dict[str, Any], state_root:
         raise ProvisionError("Native subscription settings are invalid")
 
     panel = panel or PanelClient(config)
-    inbound_ids = visible_vless_inbound_ids(panel.call("GET", "/panel/api/inbounds/list"))
+    listing = panel.call("GET", "/panel/api/inbounds/list")
+    inbound_ids = visible_vless_inbound_ids(listing)
+    if _SYNC in config:
+        config[_SYNC].bind(listing, inbound_ids)
     if not inbound_ids:
         raise ProvisionError("No public VLESS inbound is available")
     email = str(state["panel_email"])
     existing = get_client(panel, email)
     if request_value.get("schema_version") == 3:
-        prepare_quota_identity(request_value, state, existing, panel, state_root)
+        prepare_quota_identity(request_value, state, existing, panel, state_root, config=config)
+    if _SYNC in config and existing is not None:
+        raise ProvisionError("Sync create requires absence")
     if existing is None:
         panel.call(
             "POST",
@@ -620,6 +874,8 @@ def provision(request_value: dict[str, Any], config: dict[str, Any], state_root:
         )
         existing = get_client(panel, email)
     assert_matching_client(existing, state, inbound_ids)
+    if _SYNC in config:
+        config[_SYNC].check_targets(existing, True)
     reconcile_entitlements(panel, existing, state, inbound_ids, enabled=enabled,
                            expires_at_ms=int(expires_at.timestamp() * 1000),
                            device_limit=device_limit, quota_bytes=quota_bytes)
@@ -681,15 +937,20 @@ def update_entitlements(
         raise ProvisionError("Native subscription settings are invalid")
 
     panel = PanelClient(config)
-    inbound_ids = visible_vless_inbound_ids(panel.call("GET", "/panel/api/inbounds/list"))
+    listing = panel.call("GET", "/panel/api/inbounds/list")
+    inbound_ids = visible_vless_inbound_ids(listing)
+    if _SYNC in config:
+        config[_SYNC].bind(listing, inbound_ids)
     if not inbound_ids:
         raise ProvisionError("No public VLESS inbound is available")
     email = str(state["panel_email"])
     existing = get_client(panel, email)
     assert_matching_client(existing, state, inbound_ids)
+    if _SYNC in config:
+        config[_SYNC].check_targets(existing, False)
 
     if request_value.get("schema_version") == 3:
-        prepare_quota_identity(request_value, state, existing, panel, state_root)
+        prepare_quota_identity(request_value, state, existing, panel, state_root, config=config)
 
     reconcile_entitlements(panel, existing, state, inbound_ids, enabled=enabled,
                            expires_at_ms=expires_at_ms, device_limit=device_limit, quota_bytes=quota_bytes)
@@ -753,7 +1014,13 @@ def disable_placement(request_value: dict[str, Any], config: dict[str, Any], sta
     version = integer(request_value.get("desired_version"), 1, 2_147_483_647)
     states = retained_access_states(state_root, access_id, version)
     panel = PanelClient(config)
-    assert_placement_inventory(panel, access_id, states)
+    if _EMPTY_B in config:
+        initial = config[_EMPTY_B]
+        initial.check_empty()
+        if states or initial.reads != 1 or initial.commits != 1:
+            raise ProvisionError("Initial secondary inventory is not empty")
+    else:
+        assert_placement_inventory(panel, access_id, states)
     existing = {}
     # Validate all identities before the first mutation. Unknown or foreign
     # material is not permission to disable someone else's client.
@@ -840,10 +1107,14 @@ def reconcile_entitlements(panel: PanelClient, existing: dict[str, Any] | None,
                 client,
             )
         except ProvisionError as exc:
+            if getattr(panel, "sync", None) is not None:
+                raise
             update_error = exc
 
         verified = get_client(panel, email)
         assert_matching_client(verified, state, inbound_ids)
+        if getattr(panel, "sync", None) is not None:
+            panel.sync.check_targets(verified, True)
         if not entitlements_match(
             verified,
             enabled=enabled,
@@ -851,6 +1122,12 @@ def reconcile_entitlements(panel: PanelClient, existing: dict[str, Any] | None,
             device_limit=device_limit,
             quota_bytes=quota_bytes,
         ):
+            if update_error is not None:
+                # The absolute update may still arrive after this stale read.
+                # An additive repair would then apply the same change twice.
+                raise update_error
+            if getattr(panel, "sync", None) is not None:
+                raise ProvisionError("Sync adjustment refused")
             adjustment = safe_bulk_entitlement_adjustment(
                 verified,
                 expires_at_ms=expires_at_ms,
@@ -1049,6 +1326,8 @@ def get_client(panel: PanelClient, email: str) -> dict[str, Any] | None:
     try:
         value = panel.call("GET", f"/panel/api/clients/get/{parse.quote(email, safe='')}")
     except ProvisionError as lookup_error:
+        if getattr(panel, "sync", None) is not None and panel.sync.sent:
+            raise
         # A failed GET may be an outage or payload-building failure, not absence.
         # The unpaginated list endpoint must independently prove nonexistence.
         listing = panel.call("GET", "/panel/api/clients/list")
@@ -1105,11 +1384,13 @@ def assert_no_quota_reset(record: dict[str, Any]) -> None:
 
 
 def prepare_quota_identity(value: dict[str, Any], state: dict[str, Any], record: dict[str, Any] | None,
-                           panel: PanelClient, state_root: Path) -> None:
+                           panel: PanelClient, state_root: Path, *, config: dict[str, Any]) -> None:
     budget = validate_traffic_budget(value.get("traffic_budget"))
     if budget is None:
         return
     states = retained_access_states(state_root, value["access_id"], value["desired_version"])
+    if _SYNC in config:
+        config[_SYNC].bind_retained(states, config[_SYNC].email)
     assert_placement_inventory(panel, value["access_id"], states)
     for email, previous in states.items():
         if email == state["panel_email"]:
@@ -1198,7 +1479,9 @@ def record_quota_counters(value: dict[str, Any], config: dict[str, Any], state_r
             raise ProvisionError("Retained placement traffic identity disappeared")
         assert_quota_counter_progress(epoch, counter)
         epochs[key] = {**epoch, **counter, "terminal": epoch["terminal"] or value["enabled"] is False}
-    atomic_json(path, {**fence, "quota_epochs": epochs, "quota_counters": [counters[key] for key in sorted(counters)]})
+    if _SYNC in config:
+        config[_SYNC].require_reads()
+    placement_write(config, path, {**fence, "quota_epochs": epochs, "quota_counters": [counters[key] for key in sorted(counters)]})
     if value["enabled"] is True and value.get("traffic_budget") is not None:
         epoch = epochs[value["traffic_budget"]["epoch_id"]]
         if quota_bytes(epoch["up_bytes"]) + quota_bytes(epoch["down_bytes"]) >= placement_quota_limit(value):
@@ -1259,8 +1542,11 @@ def sync_directory(path: Path) -> None:
             os.close(descriptor)
 
 
-def atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+def atomic_json(path: Path, value: dict[str, Any], *, check=None) -> None:
+    if check is not None:
+        check()
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -1269,6 +1555,8 @@ def atomic_json(path: Path, value: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(name, 0o600)
+        if check is not None:
+            check()
         os.replace(name, path)
         sync_directory(path.parent)
     finally:
@@ -1318,20 +1606,37 @@ def main() -> int:
     parser.add_argument("--state-root", type=Path, default=Path("/var/lib/wavemesh-agent/access"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cleanup-previous", action="store_true")
+    parser.add_argument("--require-local-vless-sync", action="store_true")
+    parser.add_argument("--require-empty-secondary", action="store_true")
     args = parser.parse_args()
+    if args.require_empty_secondary and args.capabilities:
+        return 1
     if args.capabilities:
         print(json.dumps({"access_command_schemas": [1, 2, 3], "placement_fence": 5, "disable_absent": True,
                           "unknown_effect_barrier": 1, "traffic_budget": 1, "counter_observations": 1,
                           "quota_protocol_version": 2}))
         return 0
     try:
+        initial = None
+        if args.require_empty_secondary:
+            from initial_empty import EmptySecondary
+            initial = EmptySecondary(args)
         # Lock order: node, then access. Hold through configuration read, panel
         # read/write/readback and durable output, including replacement cleanup.
         with node_mutation_lock():
             for directory in assert_no_pending_node_transaction(args.config.parent / "transactions"):
                 sync_directory(directory)
-            command = json.loads(args.request.read_text(encoding="utf-8"))
-            config = json.loads(args.config.read_text(encoding="utf-8"))
+            opts = {"object_pairs_hook": strict_object} if initial is not None else {}
+            command = json.loads(args.request.read_text(encoding="utf-8"), **opts)
+            config = json.loads(args.config.read_text(encoding="utf-8"), **opts)
+            if initial is not None:
+                initial.bind(command, config, __file__)
+                config[_EMPTY_B] = initial
+            if args.require_local_vless_sync:
+                if args.cleanup_previous or args.output is None:
+                    raise ProvisionError("Invalid sync action")
+                challenge = json.loads(args.request.with_name("sync.json").read_text(encoding="utf-8"), object_pairs_hook=strict_object)
+                config[_SYNC] = SyncEnable(challenge, command)
             if args.cleanup_previous:
                 removed = cleanup_previous(command, config, args.state_root)
                 print(f"access_cleanup=PASS removed={removed}")
@@ -1345,7 +1650,12 @@ def main() -> int:
                 result = provision(command, config, args.state_root)
             else:
                 raise ProvisionError("Unsupported access lifecycle operation")
-            atomic_json(args.output, result)
+            if args.require_local_vless_sync:
+                if not config[_SYNC].ack:
+                    raise ProvisionError("Sync result unavailable")
+                result = {"sync": challenge, "material": result,
+                          "continuity": config[_SYNC].parent_continuity(config)}
+            placement_write(config, args.output, result)
             print(f"access_runtime=PASS operation={operation}")
             return 0
     except Exception as exc:

@@ -158,8 +158,10 @@ class NodeMtlsRuntime:
         self,
         config: MtlsRuntimeConfig,
         state: NodeMtlsState | None = None,
+        *, scoped_backend=None,
     ) -> None:
         self.config = config
+        self.scoped_backend = scoped_backend
         self.state = state or NodeMtlsState(config.state_root)
         self.runtime_path = config.state_root / "runtime.json"
         self.runtime = (
@@ -294,6 +296,10 @@ class NodeMtlsRuntime:
             self._record_failure(type(exc).__name__.upper(), False, current)
         return self.status()
 
+    def assert_scoped_deadline_supported(self, deadline):
+        deadline.check()
+        self._mtls_transport().assert_scoped_deadline_supported(deadline)
+
     def api_json(
         self,
         method: str,
@@ -303,14 +309,24 @@ class NodeMtlsRuntime:
         headers: dict[str, str] | None = None,
         *,
         heartbeat_receipt: Callable[[dict[str, Any]], None] | None = None,
+        scoped_deadline=None,
     ) -> dict[str, Any]:
         """Send an authenticated mTLS request after verifying the active identity."""
+        if scoped_deadline is not None:
+            self.assert_scoped_deadline_supported(scoped_deadline)
         if self.config.mode != "shadow":
             raise MtlsRuntimeError("mTLS transport is disabled")
-        active = self.state.active_identity(self._expected_identity_uri())
-        if active is None or parse_certificate_expiry(active) <= datetime.now(timezone.utc):
+        timing = {} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}
+        active = self.state.active_identity(self._expected_identity_uri(), **timing)
+        if scoped_deadline is not None:
+            from scoped_identity import current
+            current(scoped_deadline, runtime=self, active=active)
+        if active is None or parse_certificate_expiry(active, **timing) <= datetime.now(timezone.utc):
+            if scoped_deadline is not None:
+                scoped_deadline.mark_unknown()
             raise MtlsRuntimeError("Active mTLS identity is unavailable")
         observation = {"heartbeat_receipt": heartbeat_receipt} if heartbeat_receipt is not None else {}
+        if scoped_deadline is not None: observation["scoped_deadline"] = scoped_deadline
         response = self._mtls_transport().api_json(
             method,
             path,
@@ -319,6 +335,10 @@ class NodeMtlsRuntime:
             headers=headers,
             **observation,
         )
+        if scoped_deadline is not None:
+            # No unscoped lifecycle or retry-state writes during the held window.
+            current(scoped_deadline, runtime=self, active=active)
+            return response
         heartbeat_path = f"internal/v1/nodes/{self.config.node_id}/heartbeat"
         if (
             method.upper() == "POST"
@@ -352,7 +372,8 @@ class NodeMtlsRuntime:
         return NodeCertificateLifecycleClient(client_config, state=self.state)
 
     def _mtls_transport(self) -> NodeMtlsTransport:
-        return NodeMtlsTransport(self._mtls_client_config(), state=self.state)
+        options = {} if self.scoped_backend is None else {"scoped_backend":self.scoped_backend}
+        return NodeMtlsTransport(self._mtls_client_config(), state=self.state, **options)
 
     def _mtls_client_config(self) -> MtlsClientConfig:
         if not self.config.mtls_api_base:

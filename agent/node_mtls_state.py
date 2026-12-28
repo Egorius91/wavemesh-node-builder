@@ -236,7 +236,16 @@ class NodeMtlsState:
                     raise MtlsStateError("Temporary mTLS generation path is unsafe")
                 shutil.rmtree(generation_temp)
 
-    def active_identity(self, expected_identity_uri: str | None = None) -> ActiveIdentity | None:
+    def active_identity(self, expected_identity_uri: str | None = None, *, scoped_deadline=None) -> ActiveIdentity | None:
+        if scoped_deadline is not None:
+            from scoped_deadline import ScopedDeadline, DeadlineStop
+            if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+            scoped_deadline.check()
+            if getattr(scoped_deadline._root, "_initial_identity", None) is None:
+                scoped_deadline.mark_unknown()
+                raise DeadlineStop("DEADLINE_IDENTITY_CUSTODY_REQUIRED")
+            from scoped_identity import current
+            return current(scoped_deadline, state=self, uri=expected_identity_uri).active
         self._ensure_layout()
         if not self.active_link.exists() and not self.active_link.is_symlink():
             return None
@@ -480,13 +489,15 @@ class NodeMtlsState:
             except FileNotFoundError:
                 pass
 
-    def _private_key_public_hash(self, key_path: Path) -> str:
-        public_der = self._run_bytes(["pkey", "-in", str(key_path), "-pubout", "-outform", "DER"])
+    def _private_key_public_hash(self, key_path: Path, *, scoped_deadline=None) -> str:
+        timing = {} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}
+        public_der = self._run_bytes(["pkey", "-in", str(key_path), "-pubout", "-outform", "DER"], **timing)
         return hashlib.sha256(public_der).hexdigest()
 
-    def _certificate_public_hash(self, certificate_path: Path) -> str:
-        public_pem = self._run_bytes(["x509", "-in", str(certificate_path), "-pubkey", "-noout"])
-        public_der = self._run_bytes(["pkey", "-pubin", "-outform", "DER"], input_bytes=public_pem)
+    def _certificate_public_hash(self, certificate_path: Path, *, scoped_deadline=None) -> str:
+        timing = {} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}
+        public_pem = self._run_bytes(["x509", "-in", str(certificate_path), "-pubkey", "-noout"], **timing)
+        public_der = self._run_bytes(["pkey", "-pubin", "-outform", "DER"], input_bytes=public_pem, **timing)
         return hashlib.sha256(public_der).hexdigest()
 
     def _csr_hash(self, csr_path: Path) -> str:
@@ -511,26 +522,41 @@ class NodeMtlsState:
         if os.name != "nt" and actual_mode != PRIVATE_FILE_MODE:
             raise MtlsStateError(f"mTLS state file permissions are invalid: {path.name}")
 
-    def _run(self, arguments: list[str]) -> None:
-        self._run_bytes(arguments)
+    def _run(self, arguments: list[str], *, scoped_deadline=None) -> None:
+        timing = {} if scoped_deadline is None else {"scoped_deadline":scoped_deadline}
+        self._run_bytes(arguments, **timing)
 
     def _run_text(self, arguments: list[str]) -> str:
         return self._run_bytes(arguments).decode("utf-8", errors="strict")
 
-    def _run_bytes(self, arguments: list[str], input_bytes: bytes | None = None) -> bytes:
-        if shutil.which(self.openssl_binary) is None:
-            raise MtlsStateError("OpenSSL binary is not available")
-        completed = subprocess.run(
-            [self.openssl_binary, *arguments],
-            input=input_bytes,
-            capture_output=True,
-            check=False,
-            timeout=30,
-        )
-        if completed.returncode != 0:
-            message = completed.stderr.decode("utf-8", errors="replace").strip()
-            raise MtlsStateError(f"OpenSSL operation failed: {safe_error(message)}")
-        return completed.stdout
+    def _run_bytes(self, arguments: list[str], input_bytes: bytes | None = None, *, scoped_deadline=None) -> bytes:
+        operation = None
+        if scoped_deadline is not None:
+            from scoped_deadline import ScopedDeadline, DeadlineStop
+            if not isinstance(scoped_deadline,ScopedDeadline): raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
+            operation = scoped_deadline.slice(30)
+        try:
+            if shutil.which(self.openssl_binary) is None:
+                raise MtlsStateError("OpenSSL binary is not available")
+            completed = subprocess.run(
+                [self.openssl_binary, *arguments],
+                input=input_bytes,
+                capture_output=True,
+                check=False,
+                timeout=30 if operation is None else operation.timeout(),
+            )
+            if operation is not None: operation.confirm()
+            if completed.returncode != 0:
+                message = completed.stderr.decode("utf-8", errors="replace").strip()
+                raise MtlsStateError(f"OpenSSL operation failed: {safe_error(message)}")
+            if operation is not None: operation.confirm()
+            return completed.stdout
+        except BaseException:
+            if scoped_deadline is None: raise
+            scoped_deadline.mark_unknown()
+            from scoped_deadline import DeadlineStop
+            raise DeadlineStop("DEADLINE_PROCESS_UNKNOWN_NO_REPLAY") from None
+
 
     def _temporary_path(self, directory: Path, label: str) -> Path:
         descriptor, name = tempfile.mkstemp(prefix=f".{label}.", dir=directory)

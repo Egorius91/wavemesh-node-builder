@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 MATCH_KEYS = {"domain", "ip", "port", "sourcePort", "localPort", "network", "source", "sourceIP", "user", "inboundTag", "protocol", "attrs"}
@@ -45,6 +46,44 @@ def validate_exit_selectors(template, selectors):
             raise ValueError("Auto Route selector is not a supported Exit outbound")
 
 
+def scoped_auto_rules(template):
+    """Only exact user+inbound rules to EU-only balancers may precede a guard."""
+    rules = template.get("routing", {}).get("rules", [])
+    balances = template.get("routing", {}).get("balancers", [])
+    found = []
+    identities = set()
+    for rule in rules:
+        tag = rule.get("ruleTag", "")
+        if not tag.startswith("wm-scoped-auto-"):
+            continue
+        suffix = tag.removeprefix("wm-scoped-auto-")
+        users, inbounds = rule.get("user"), rule.get("inboundTag")
+        if (not re.fullmatch(r"[a-f0-9]{32}", suffix)
+                or set(rule) != {"type", "inboundTag", "user", "balancerTag", "ruleTag"}
+                or rule.get("type") != "field" or not isinstance(users, list) or len(users) != 1
+                or not isinstance(users[0], str) or not re.fullmatch(r"[A-Za-z0-9_-]{3,128}", users[0])
+                or not isinstance(inbounds, list) or len(inbounds) != 1
+                or not isinstance(inbounds[0], str) or not inbounds[0].startswith("wm-route-")
+                or rule.get("balancerTag") != "wm-balancer-scoped-" + suffix
+                or (inbounds[0], users[0].lower()) in identities):
+            raise ValueError("scoped Auto rule is not an exact isolated binding")
+        owners = [b for b in balances if b.get("tag") == rule["balancerTag"]]
+        if len(owners) != 1 or len(owners[0].get("selector", [])) != 2 or len(set(owners[0]["selector"])) != 2:
+            raise ValueError("scoped Auto requires exactly two Exit selectors")
+        # Validate prefix matching and no direct/unknown expansion separately.
+        validate_exit_selectors(template, owners[0]["selector"])
+        guards = [r for r in rules if r.get("inboundTag") == inbounds
+                  and r.get("ruleTag", "").startswith("wm-guard-wm-route-")
+                  and r.get("outboundTag") == BLOCK_TAG]
+        bases = [r for r in rules if r.get("inboundTag") == inbounds
+                 and r.get("ruleTag", "").startswith("wm-rule-")]
+        if len(guards) != 1 or len(bases) != 1 or not rules.index(rule) < rules.index(bases[0]) < rules.index(guards[0]):
+            raise ValueError("scoped Auto lacks an unchanged underlying managed route and deny")
+        identities.add((inbounds[0], users[0].lower()))
+        found.append(rule)
+    return found
+
+
 def validate_eu_only(template, config=None):
     """Check managed client routing before apply, snapshot and restore."""
     balancers = template.get("routing", {}).get("balancers", [])
@@ -61,6 +100,7 @@ def validate_eu_only(template, config=None):
         validate_exit_selectors(template, balancer.get("selector", []))
     rules = template.get("routing", {}).get("rules", [])
     ensure_unique(rules, "ruleTag", "routing rule tags")
+    scoped = scoped_auto_rules(template)
     protected = [r for r in rules if r.get("ruleTag", "").startswith("wm-rule-")]
     for index, rule in enumerate(rules):
         guard = rule.get("ruleTag", "").startswith("wm-guard-wm-route-")
@@ -73,7 +113,7 @@ def validate_eu_only(template, config=None):
             raise ValueError("Auto Route rule has an unsupported inbound")
         for preceding in rules[:index]:
             prior_tags = preceding.get("inboundTag")
-            if not isinstance(prior_tags, list) or not prior_tags or (tags[0] in prior_tags and not (guard and preceding in protected)):
+            if not isinstance(prior_tags, list) or not prior_tags or (tags[0] in prior_tags and preceding not in scoped and not (guard and preceding in protected)):
                 raise ValueError("Auto Route client traffic can be shadowed by another rule")
         if "outboundTag" in rule and rule["outboundTag"] != BLOCK_TAG:
             if guard or not rule["outboundTag"].startswith("wm-exit-"):
@@ -85,6 +125,11 @@ def validate_eu_only(template, config=None):
                 raise ValueError("Auto Route block outbound differs from policy")
         elif len([b for b in balancers if b.get("tag") == rule["balancerTag"]]) != 1:
             raise ValueError("Auto Route references an absent or duplicated balancer")
+    for rule in scoped:
+        for prior in rules[:rules.index(rule)]:
+            tags = prior.get("inboundTag")
+            if not isinstance(tags, list) or not tags or (rule["inboundTag"][0] in tags and prior not in scoped):
+                raise ValueError("scoped Auto can be shadowed")
     if config and config.get("node", {}).get("role") == "entry":
         for route in config.get("routes", []):
             if route.get("kind") not in ("auto", "cascade") or not route.get("enabled", True):
