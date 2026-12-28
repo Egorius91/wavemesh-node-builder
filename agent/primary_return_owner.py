@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import threading
 from copy import deepcopy
 from datetime import datetime, timezone
 
@@ -70,6 +71,7 @@ class RetainedPrimary:
     def __init__(self, *, clock, custody, session, sender, receiver):
         require(type(clock) is ClockOwner)
         self._pid = os.getpid()
+        self._thread = threading.current_thread()
         self._clock = clock
         self._deadline = clock.deadline
         self._custody = custody
@@ -102,7 +104,7 @@ class RetainedPrimary:
         return stock_snapshot(self._session)
 
     def _check(self):
-        require(os.getpid() == self._pid)
+        require(os.getpid() == self._pid and threading.current_thread() is self._thread)
         facts = self._primary()
         require(self._custody() == self._binding)
         require((self._sender.identity(), self._receiver.identity()) == self._holders)
@@ -163,19 +165,38 @@ class RetainedPrimary:
                          observed_at=instant(), held_current=True)
             packet = dict(schema="wm-primary-return/1", cold=c, held_journal=j,
                           current_journal=current, owner_readback=owner, sender=s, receiver=r)
-            require(journal.observed(digest(packet)) is None)
+            # Keep the exact proof that was observed, never the caller's copy.
+            self._observed = deepcopy(packet)
+            self._observed_pin = digest(self._observed)
+            require(journal.observed(self._observed_pin) is None)
             self._check()
+            self._last_readback = self._observed["owner_readback"]["observed_at"]
             self._state = "OBSERVED_ONLY"
-            return deepcopy(packet)
+            return deepcopy(self._observed)
         except BaseException:
+            self._state = "UNKNOWN"
             self._deadline.mark_unknown()
             raise
 
     def current(self):
+        """Refresh only HELD for SaaS. No second session or journal transition."""
         require(self._state == "OBSERVED_ONLY")
+        self._state = "UNKNOWN"
         try:
-            self._check()
+            packet = deepcopy(self._observed)
+            require(digest(packet) == self._observed_pin)
+            # Timestamp before the live read so a slow observer cannot make a
+            # stale check appear newer. UTC timestamps have fixed ms precision.
+            observed = instant()
+            require(observed >= self._last_readback)
+            cold, held, current = self._check()
+            require((cold, held, current) ==
+                    (packet["cold"], packet["held_journal"], packet["current_journal"]))
+            packet["owner_readback"]["observed_at"] = observed
+            self._deadline.check()
+            self._last_readback = observed
+            self._state = "OBSERVED_ONLY"
+            return packet
         except BaseException:
-            self._state = "UNKNOWN"
             self._deadline.mark_unknown()
             raise

@@ -112,6 +112,9 @@ class InitialOwner:
         self.source = source_snapshot(session)
         self.temporal = bind_temporal_inputs(executor.scope, session.window, saas_scope)
         authority = self.root.authority
+        # Matching the five public window fields alone would let a different
+        # paid period or primary-return trust file inherit this clock.
+        require(authority.temporal_inputs_sha256 == digest(vars(self.temporal)))
         require(session.phase == "HELD_VERIFIED" and self.owner_birth == session.window["owner_birth"]
                 and self.root.window_sha256 == self.temporal.native_window_sha256
                 and all(getattr(authority, key) == getattr(self.temporal, key)

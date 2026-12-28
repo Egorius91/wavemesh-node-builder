@@ -144,7 +144,7 @@ class ClockOwner:
         self._issued = ScopeTimeAuthority(f.scope_sha256, f.scope_id, f.node_id,
             f.tenant_id, f.access_id, f.not_before, f.not_after, t.grant_expires_at,
             t.credential_expires_at, pair.clock_error_seconds, pair.drift_limit_seconds,
-            completion, journal, minimum_start)
+            completion, journal, minimum_start, temporal_inputs_sha256=digest(vars(f)))
         self._closed = False
         try:
             self.deadline = ScopedDeadline(self._inputs[0], self._issued,
@@ -156,6 +156,7 @@ class ClockOwner:
 
     def _verify(self, authority):
         require(not self._closed and authority is self._issued)
+        require(authority.temporal_inputs_sha256 == digest(vars(self._facts)))
         self._closed = True
         self._measure()
         # The process consuming the authority must be on the measured node.

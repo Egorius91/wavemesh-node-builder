@@ -54,6 +54,9 @@ class ScopeTimeAuthority:
     completion_reserve_seconds: float
     journal_reserve_seconds: float
     minimum_start_seconds: float
+    # Non-dispatch clocks need no manifest. Initial ownership requires the
+    # complete input pin from the issuer, never a later reconstruction.
+    temporal_inputs_sha256: str | None = None
 
 
 class ScopedDeadline:

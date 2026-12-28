@@ -38,3 +38,13 @@ class TermsTests(unittest.TestCase):
         self.assertTrue(f.deadline.unknown)
         self.assertFalse(f.events)
         self.assertFalse((f.journal / "execution.json").exists())
+
+    def test_same_window_with_different_paid_period_cannot_inherit_clock(self):
+        f = OwnerHookFixture(self, initialize=False)
+        # Still covers the same command window and passes date validation.
+        f.saas_scope["periodExpiresAt"] = f.stamp(1801)
+        with self.assertRaisesRegex(DeadlineStop, "INITIAL_OWNER_BINDING_LOST_NO_REPLAY"):
+            f.executor.bind_initial_owner(f.session, saas_scope=f.saas_scope, retain_pin=f.retain)
+        self.assertTrue(f.deadline.unknown)
+        self.assertFalse(f.transport.api_json.called)
+        self.assertFalse((f.journal / "execution.json").exists())

@@ -4,6 +4,7 @@ transitions and local handback run here. No native or operational authority.
 """
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
@@ -17,6 +18,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "agent"), str(ROOT / "scripts/lib")]
 from test_one_access_scoped import fixture
+from scope_time_inputs import bind_temporal_inputs
 import one_access
 import one_access_owner
 import one_access_probes
@@ -105,10 +107,6 @@ class OwnerHookFixture:
         authority = ScopeTimeAuthority(digest(self.scope), str(uuid4()), self.scope["node_id"],
             self.scope["tenant_id"], self.scope["access_id"], self.stamp(-60), self.stamp(900),
             self.stamp(890), self.stamp(870), 1.0, 0.1, 4, 1, 2)
-        origin = self.clock
-        self.deadline = ScopedDeadline(self.scope, authority, verify_authority=lambda a: case.assertIs(a, authority),
-            wall=lambda: self.clock.timestamp(), monotonic=lambda: 100 + (self.clock - origin).total_seconds())
-        self.executor = one_access.OneAccessExecutor(self.agent, self.scope, self.journal, scoped_deadline=self.deadline)
         s = self.session = object.__new__(stock_cold_start.StockColdSession)
         s.device = self
         s.scope = deepcopy(self.scope)
@@ -138,6 +136,13 @@ class OwnerHookFixture:
         s.phase, s.closed = "HELD_VERIFIED", False
         s.native_verified = s.native_route_verified = s.native_balancer_verified = True
         s.expected, s.core_birth = ({"unit": "effective"}, "a" * 64), {"core": 1}
+        s.window["expected_effective_sha256"] = digest(s.expected[0])
+        facts = bind_temporal_inputs(self.scope, s.window, self.saas_scope)
+        authority = replace(authority, temporal_inputs_sha256=digest(vars(facts)))
+        origin = self.clock
+        self.deadline = ScopedDeadline(self.scope, authority, verify_authority=lambda a: case.assertIs(a, authority),
+            wall=lambda: self.clock.timestamp(), monotonic=lambda: 100 + (self.clock - origin).total_seconds())
+        self.executor = one_access.OneAccessExecutor(self.agent, self.scope, self.journal, scoped_deadline=self.deadline)
         s.ledger = SimpleNamespace(events=[])
         s.root = self.root / "cold"
         s.root.mkdir()

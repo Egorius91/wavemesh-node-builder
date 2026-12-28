@@ -436,7 +436,10 @@ def experiment(actors, report):
         report["phase"]="packet"
         good=check_saas(trust,receipt,expected)
         assert good["ok"] and len(good["proof"])==64
-        owner.current()
+        refreshed=owner.current()
+        assert refreshed["owner_readback"]["observed_at"] >= receipt["owner_readback"]["observed_at"]
+        refreshed["owner_readback"]["observed_at"]=receipt["owner_readback"]["observed_at"]
+        assert refreshed == receipt
         report.update(contract=True,proof=good["proof"])
         # Negative control: another receiver's tag cannot be spliced in.
         mixed=dict(receipt,receiver=dict(receipt["receiver"],request_tag=initial["request_tag"]))
