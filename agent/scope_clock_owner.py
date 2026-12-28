@@ -171,5 +171,15 @@ class ClockOwner:
         self._current()
         self._closed = False
 
+    def primary_binding(self, deadline, *, trust_sha256, cold_source_sha256):
+        """Only the A owner of this issued deadline can attest these pins."""
+        require(deadline is self.deadline and deadline.authority is self._issued)
+        deadline.check()  # Revalidates all three original inputs and live readers.
+        _, window, saas = self._inputs
+        require(self._facts.node_id == saas["primary"]["nodeId"])
+        require(window["purpose"] == "identity" and window["source_sha256"] == cold_source_sha256)
+        require(saas.get("primaryReturnTrustSha256") == trust_sha256)
+        return self._facts
+
     def close(self):
         self._closed = True

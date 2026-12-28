@@ -305,6 +305,11 @@ def fixture(actors,profile):
     return a,cfg,s,bind,terms
 
 
+class FixturePrimary(RetainedPrimary):
+    def _snapshot(self):
+        return self._session()
+
+
 class HeldFixture:
     """Real process handles and inotify, synthetic cold/panel and A_ENABLE."""
     def __init__(self, a, cfg, bind, actors, profile, terms):
@@ -379,6 +384,15 @@ def experiment(actors, report):
     assert receiver.read_once()["request_tag"]==initial["request_tag"]
     report["phase"]="clock"
     original={key:digest(p.identity()) for key,p in actors.items()}
+    # Freeze the file before the clock pins the full scope. The 231 ms bound
+    # is the fixture's 180 ms ceiling + 50 ms drift + 1 ms rounding margin.
+    trust=dict(schema="wm-primary-return-trust/1",scope_id=s["scopeId"],scope_sha256=digest(a),
+               window_sha256=window_pin(cfg),cold_source_sha256=cfg["source_sha256"],
+               sender_holder="lab-sender",receiver_holder="lab-receiver",
+               custody_approval_sha256=digest(["synthetic-only",original]),
+               expected_egress_ref=digest(EGRESS),address_family=4,clock_error_ms=231)
+    raw=encoded(trust)+b"\n"
+    s["primaryReturnTrustSha256"]=hashlib.sha256(raw).hexdigest()
     active_until=int(datetime.fromisoformat(cfg["not_after"]).timestamp())*NS + NS
     def custody(facts,pins):
         assert pins==original and facts.existing_rights_reference_sha256==digest(read_json(HERE/"right.json"))
@@ -397,11 +411,7 @@ def experiment(actors, report):
     held=HeldFixture(a,cfg,bind,actors,profile,terms)
     try:
         cold=held()[0]
-        trust=dict(schema="wm-primary-return-trust/1",scope_id=s["scopeId"],scope_sha256=digest(a),
-                   window_sha256=window_pin(cfg),cold_source_sha256=cfg["source_sha256"],
-                   sender_holder="lab-sender",receiver_holder="lab-receiver",
-                   custody_approval_sha256=digest(["synthetic-only",original]),
-                   expected_egress_ref=digest(EGRESS),address_family=4,clock_error_ms=guard.packet_error_ms)
+        assert trust["clock_error_ms"] == guard.packet_error_ms
         keys=("tenant_id","node_id","access_id","node_version","config_sha256")
         expected=dict(scopeId=s["scopeId"],scopeSha256=digest(a),windowSha256=window_pin(cfg),
                       materialSha256=digest(terms),
@@ -410,8 +420,8 @@ def experiment(actors, report):
                       completedAt=round(datetime.fromisoformat(cfg["not_before"]).timestamp()*1000)+1000,
                       cold=dict(**{k:a[k] for k in keys},**bind,
                                 identity_sha256=digest({"client_uuid":profile["identity"],"panel_email":"fixture","sub_id":"fixture"})))
-        owner=RetainedPrimary(clock=guard,custody=lambda:(trust,expected,digest(profile)),
-                              held=held,sender=sender,receiver=receiver)
+        owner=FixturePrimary(clock=guard,custody=lambda:(raw,expected,digest(profile)),
+                             session=held,sender=sender,receiver=receiver)
         report["phase"]="refusal"
         assert actors["B"].call("lost") is True
         report["B"]="REFUSED_BEFORE_BYTES"
