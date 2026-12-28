@@ -42,6 +42,7 @@ class OneAccessExecutor:
         self.agent, self.scope, self.root = agent, parse_scope(scope), journal_root
         self.scoped_deadline = scoped_deadline
         self._initial_owner = None
+        self._first_preparation = None
         self._command_active = False
         self._command_lease = None
         self._retained_stock_probe_sessions = ()
@@ -64,17 +65,23 @@ class OneAccessExecutor:
             raise OneAccessError("ONE_ACCESS_CONTEXT")
         self.prefix = f"internal/v1/nodes/{scope['node_id']}/one-access/commands"
 
-    def _deadline_gate(self, *, command_deadline=None):
+    def _deadline_gate(self, *, command_deadline=None, step=None):
         from scoped_deadline import ScopedDeadline, DeadlineStop
         if not isinstance(self.scoped_deadline, ScopedDeadline):
             raise DeadlineStop("DEADLINE_AUTHORITY_REQUIRED")
         self.scoped_deadline.assert_scope(self.scope)
         self.scoped_deadline.check()
         # Gate BEFORE journal/LEASE: stock HTTP has no audited absolute deadline.
-        self.agent.mtls_runtime.assert_scoped_deadline_supported(self._phase_deadline(command_deadline))
-        # A local process binding is necessary, never native admission. Keep
-        # the original pre-journal refusal for unaudited identity/health/cold/profile.
-        raise DeadlineStop("DEADLINE_FULL_SCOPED_CHAIN_REQUIRED")
+        deadline = self._phase_deadline(command_deadline)
+        self.agent.mtls_runtime.assert_scoped_deadline_supported(deadline)
+        flow = getattr(self, "_first_preparation", None)
+        if flow is None or step is None:
+            raise DeadlineStop("DEADLINE_FULL_SCOPED_CHAIN_REQUIRED")
+        from first_preparation import FirstPreparation
+        if type(flow) is not FirstPreparation or flow.executor is not self:
+            deadline.mark_unknown()
+            raise DeadlineStop("DEADLINE_FULL_SCOPED_CHAIN_REQUIRED")
+        flow.enter(step, deadline)
 
     @staticmethod
     def _owner_deadline_abi(owner):
@@ -172,10 +179,36 @@ class OneAccessExecutor:
         from scoped_observation import bind
         bind(self, panel_backend, runtime_sha256)
 
+    def prepare_first_secondary(self, *, clock, trust, panel_backend, runtime_sha256):
+        """Inside the original owner's hold_initial_mtls, before assignment."""
+        from first_preparation import FirstPreparation
+        from scoped_deadline import ScopedDeadline, DeadlineStop
+        root = self.scoped_deadline
+        if type(root) is not ScopedDeadline or self._first_preparation is not None:
+            raise DeadlineStop("DEADLINE_FULL_SCOPED_CHAIN_REQUIRED")
+        try:
+            root.check()
+            self.bind_initial_probes(panel_backend, runtime_sha256=runtime_sha256)
+            flow = FirstPreparation(self, clock=clock, trust=trust)
+            flow.prepare()
+            return flow
+        except BaseException:
+            root.mark_unknown()
+            raise
+
+    def _check_secondary_sources(self):
+        from scoped_deadline import DeadlineStop
+        owner = self._initial_owner
+        scope = owner.saas_scope
+        if (scope.get("readinessProducerSha256") != hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+                or scope["secondary"].get("runtimeSha256") != owner.runtime_hash
+                or hashlib.sha256(owner.config.access_runtime_path.read_bytes()).hexdigest() != owner.runtime_hash):
+            raise DeadlineStop("FIRST_PREPARATION_SOURCE_MISMATCH")
+
     def _prepare_inventory_owner(self, session):
         from inventory_handback import prepare_owner
         from one_access_owner import InitialOwner
-        self._deadline_gate()
+        self._deadline_gate(step="prepare")
         owner = self._initial_owner
         if type(owner) is not InitialOwner or owner.session is not session or owner.executor is not self:
             raise OneAccessError("ONE_ACCESS_INITIAL_JOURNAL_OWNER_REQUIRED")
@@ -192,7 +225,7 @@ class OneAccessExecutor:
 
     def refresh_initial_inventory(self):
         # Local native-window owner only; never supplied by a command or API.
-        self._deadline_gate()
+        self._deadline_gate(step="prelease")
         self._require_stock_handback()
         from inventory_handback import refresh_initial
         with node_mutation_lock(self.root/".lock"):
@@ -216,7 +249,8 @@ class OneAccessExecutor:
         if preparation_session is not None: self._owner_deadline_abi(preparation_session)
         if getattr(self,"_command_active",False) or getattr(self,"_command_lease",None) is not None:
             self._require_command_deadline(None)
-        self._deadline_gate()
+        self._deadline_gate(step="cycle")
+        flow = self._first_preparation
         try:
             from one_access_owner import InitialOwner
             owner = self._initial_owner
@@ -321,9 +355,14 @@ class OneAccessExecutor:
                         or getattr(self, "_inventory_owner_session", None) is not None):
                     raise OneAccessError("ONE_ACCESS_STOCK_HANDBACK_REQUIRED")
                 assert_preready(self,OwnerIO(self,prepared.session),tracked)
+                if flow is not None:
+                    flow.before_lease(channel, preparation_session)
+                    assert_preready(self, OwnerIO(self, prepared.session), tracked)
                 intent("LEASE_UNKNOWN")
                 assert_preready(self,OwnerIO(self,prepared.session),tracked)
                 owner.check(self.scoped_deadline)
+                if flow is not None:
+                    flow.confirm(channel)
                 command = channel.lease(self, stage)
                 owner.check(self.scoped_deadline)
                 command_id, attempt, kind, payload = validate_access_command(command,
@@ -341,6 +380,8 @@ class OneAccessExecutor:
                 self._command_active=True
                 self._require_command_deadline(command_deadline)
                 owner.bind(command_deadline, payload)
+                if flow is not None:
+                    flow.leased(channel, command_deadline)
                 saved["commands"].append({"command_id": command_id, "attempt": attempt,
                                           "payload_sha256": digest(payload)})
                 intent("START_UNKNOWN")
@@ -407,7 +448,7 @@ class OneAccessExecutor:
             raise
 
     def _refresh_preparation_locked(self, owner, *, command_deadline):
-        self._deadline_gate(command_deadline=command_deadline)
+        self._deadline_gate(command_deadline=command_deadline, step="material")
         self._require_stock_handback()
         deadline=self._require_command_deadline(command_deadline)
         self._owner_deadline_abi(owner)
@@ -505,7 +546,7 @@ class OneAccessExecutor:
         return record,identity
 
     def refresh_post_result_inventory(self, completion):
-        self._deadline_gate()
+        self._deadline_gate(step="post-result")
         self._require_stock_handback()
         from inventory_probe_owner import InventoryProbeCompletion
         try:
@@ -577,7 +618,7 @@ class OneAccessExecutor:
             raise OneAccessError("ONE_ACCESS_HEARTBEAT_SCOPE_UNVERIFIED")
 
     def heartbeat(self, *, command_deadline=None):
-        self._deadline_gate(command_deadline=command_deadline)
+        self._deadline_gate(command_deadline=command_deadline, step="HEARTBEAT")
         self._require_stock_handback()
         deadline=self._phase_deadline(command_deadline)
         # Installed runtime ABI facts do not enable the ordinary consumer.
@@ -596,7 +637,7 @@ class OneAccessExecutor:
         return {"state": "HEARTBEAT_ACCEPTED"}
 
     def observe_stock(self, session, *, command_deadline=None):
-        self._deadline_gate(command_deadline=command_deadline)
+        self._deadline_gate(command_deadline=command_deadline, step="OBSERVATION")
         self._require_stock_handback()
         deadline=self._phase_deadline(command_deadline)
         from one_access_probes import collect_health_stock
@@ -636,7 +677,7 @@ class OneAccessExecutor:
             return self._readiness_locked(nonce,command_deadline=command_deadline)
 
     def _readiness_locked(self, nonce, *, command_deadline=None):
-        self._deadline_gate(command_deadline=command_deadline)
+        self._deadline_gate(command_deadline=command_deadline, step="READINESS")
         self._require_stock_handback()
         deadline=self._phase_deadline(command_deadline)
         if hasattr(deadline._root, "_initial_identity"):

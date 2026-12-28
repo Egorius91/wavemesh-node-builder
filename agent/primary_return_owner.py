@@ -70,6 +70,20 @@ def instant():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def receipt_pin(saas, packet):
+    """Private readback on each side. Never export the packet to B."""
+    from primary_session_order import millis
+    c, j, o = packet["cold"], packet["held_journal"], packet["owner_readback"]
+    require((c["tenant_id"], c["access_id"], c["node_id"]) ==
+            (saas["tenantId"], saas["accessId"], saas["primary"]["nodeId"]))
+    require(c["purpose"] == "identity" and c["phase"] == "HELD_VERIFIED"
+            and c["allow_add_b"] is False and c["external_window_released"] is False
+            and j == packet["current_journal"] and digest(j) == c["journal_sha256"]
+            and o["held_current"] is True and o["receipt_raw_sha256"] == digest(c)
+            and o["journal_sha256"] == c["journal_sha256"])
+    return digest(saas), digest(packet), millis(o["observed_at"])
+
+
 class RetainedPrimary:
     """No mutation of the original path. Never try B or reissue on failure."""
 
@@ -191,6 +205,20 @@ class RetainedPrimary:
             self._last_readback = self._observed["owner_readback"]["observed_at"]
             self._state = "OBSERVED_ONLY"
             return deepcopy(self._observed)
+        except BaseException:
+            self._state = "UNKNOWN"
+            self._deadline.mark_unknown()
+            raise
+
+    def retained_receipt(self):
+        """Only echo an already observed generation. No refresh or retransmission."""
+        require(self._state == "OBSERVED_ONLY")
+        try:
+            self._check()
+            packet = deepcopy(self._observed)
+            require(digest(packet) == self._observed_pin)
+            packet["owner_readback"]["observed_at"] = self._last_readback
+            return receipt_pin(self._clock._inputs[2], packet)
         except BaseException:
             self._state = "UNKNOWN"
             self._deadline.mark_unknown()

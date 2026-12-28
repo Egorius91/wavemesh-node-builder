@@ -159,7 +159,7 @@ class StockColdTests(unittest.TestCase):
         deadline=ScopedDeadline(scope,authority,verify_authority=lambda item:self.assertIs(item,authority))
         executor=one_access.OneAccessExecutor(agent,scope,root,scoped_deadline=deadline)
         # This test models installed custody, which the ordinary CLI must refuse.
-        executor._deadline_gate=lambda *,command_deadline=None: executor._phase_deadline(command_deadline).check()
+        executor._deadline_gate=lambda *,command_deadline=None,step=None: executor._phase_deadline(command_deadline).check()
         session=object.__new__(cold.StockColdSession);session.current=mock.Mock(return_value={})
         executor._stock_probe_session=session;executor._stock_probe_consumed=False
         executor._last_heartbeat_scope=digest(scope);executor._last_heartbeat_at=stamp(now);executor._last_heartbeat_abi=True

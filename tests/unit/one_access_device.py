@@ -139,11 +139,14 @@ class OwnerHookFixture:
         effective = {"unit": "effective"} if effective_factory is None else effective_factory()
         s.expected, s.core_birth = (effective, "a" * 64), {"core": 1}
         s.window["expected_effective_sha256"] = digest(s.expected[0])
-        facts = bind_temporal_inputs(self.scope, s.window, self.saas_scope)
-        authority = replace(authority, temporal_inputs_sha256=digest(vars(facts)))
-        origin = self.clock
-        self.deadline = ScopedDeadline(self.scope, authority, verify_authority=lambda a: case.assertIs(a, authority),
-            wall=lambda: self.clock.timestamp(), monotonic=lambda: 100 + (self.clock - origin).total_seconds())
+        if hasattr(case, "issue_inventory_clock"):
+            self.deadline = case.issue_inventory_clock(self, authority)
+        else:
+            facts = bind_temporal_inputs(self.scope, s.window, self.saas_scope)
+            authority = replace(authority, temporal_inputs_sha256=digest(vars(facts)))
+            origin = self.clock
+            self.deadline = ScopedDeadline(self.scope, authority, verify_authority=lambda a: case.assertIs(a, authority),
+                wall=lambda: self.clock.timestamp(), monotonic=lambda: 100 + (self.clock - origin).total_seconds())
         self.executor = one_access.OneAccessExecutor(self.agent, self.scope, self.journal, scoped_deadline=self.deadline)
         s.ledger = SimpleNamespace(events=[])
         s.root = self.root / "cold"
@@ -185,7 +188,7 @@ class OwnerHookFixture:
             self.executor._deadline_gate = self.synthetic_boundary
             self.arm()
 
-    def synthetic_boundary(self, *, command_deadline=None):
+    def synthetic_boundary(self, *, command_deadline=None, step=None):
         deadline = self.executor._phase_deadline(command_deadline)
         self.transport.assert_scoped_deadline_supported(deadline)
 

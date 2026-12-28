@@ -133,13 +133,35 @@ loop. A runtime/quiesce clears cached stock/probe context. Any actual PID/config
 change also invalidates the retained observer. A repeated command ID is refused.
 
 
-`cycle(preparation_session=owner)` is a trusted in-process Python integration,
-not a command/request/environment field or arbitrary CLI callback. It is used
-only for the validated initial unlimited nonlegacy deny (schema3, generation1,
-local desired_version1/expected_version0). The authenticated scoped lease is
-still the SaaS stage authority. A and enabled commands keep the no-hook path.
-An absent owner is refused after the bound lease, before START or runtime; the
-current Builder scope does not contain an A/B role for an earlier classification.
+The only admitted first-command path is an in-process operator holding B's
+original ClockOwner deadline, verified inventory session, HeldInventory and
+live reader. Bind the initial owner against the already validated SaaS scope
+and the independent material journal owner. Inside the same hold_initial_mtls
+context call prepare_first_secondary(clock=..., trust=..., panel_backend=...,
+runtime_sha256=...). Here runtime_sha256 pins the initial agent runtime state.
+The authenticated scope separately binds the readiness producer and executable
+file hashes. Keep the returned owner alive through assignment. Call complete()
+once after confirmed ADD, while the initial readiness is still fresh. No ADD
+or A command is sent by this owner. Losing custody or a reply precludes retry.
+
+The A and API clock readers must also have independently admitted private
+readback channels. Their primary_receipt(ticket, *, after_ms, limit) must
+return the same ticket and a live (scope digest, packet digest, UTC ms) tuple
+within that slice. After initial-check, B derives a conservative upper bound
+for the private ADD confirmation time, then adds both A error allowances.
+The retained A owner must have refreshed current() beyond that bound and
+delivered the packet through the admitted private channel. On A use
+retained_receipt() on the original thread. On the API side use receipt_pin()
+on the independently read evidence. No packet crosses the B interface. The
+final A read (after_ms=None) verifies continued custody of that same receipt
+without another measurement. Authenticity and bounded delivery of these
+private channels require independent admission. Matching tuples alone cannot
+provide either. SaaS still checks the original evidence under the access lock.
+
+The first lease remains limited to the disabled unlimited secondary with
+generation 1, version 0 to 1 and device limit 0 or 1. The executor supplies
+the bound session's begin_inventory_probe directly. Raw cycle(), arbitrary
+callbacks, profile and unscoped CLI calls have no admission.
 
 After confirmed materialize, the executor persists READINESS_UNKNOWN and asks
 that same owner for its current inventory StockColdSession. Scope must match,
@@ -156,12 +178,13 @@ or reacquire that lock. It must not manufacture a session from a historical
 receipt. Runtime/quiesce can invalidate a previously held core; native custody
 must then be independently requalified by its admitted owner.
 
-The shipped one_access.main CLI currently creates a fresh executor and has no
-native StockColdSession owner or hook wiring. It cannot provide this B path by
-itself. A supported native orchestrator/owner integration, including custody
-and deadline handling, is a production gap. The integration fixture's separate
-ExternalStockModel callback is explicitly synthetic; it is not native evidence.
-The ordinary Agent command consumer remains unchanged.
+After acknowledged RESULT the child is history. The consumed post-result
+probe and take_local_return use the original parent budget. Only
+LOCAL_INVENTORY_CLOSED with external_window_released=false is a local return.
+The separate native operator, clock readers, admission, independent database
+evidence and external handback are still required. No installation or native
+acceptance follows from the synthetic fixtures. The ordinary consumer and
+one_access.main remain unchanged.
 
 This new observation is BEFORE the B_PREPARATION result so the immediate
 CONTINUE can test current B readiness. It is not the later readiness required
