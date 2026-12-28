@@ -193,3 +193,7 @@ class InitialOwnerTests(unittest.TestCase):
                     f.executor.cycle()
                 self.assert_held(f, "MATERIAL_UNKNOWN")
                 self.assertEqual(f.events.count("material"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

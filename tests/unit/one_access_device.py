@@ -70,7 +70,7 @@ class SyntheticJournal:
 
 
 class OwnerHookFixture:
-    def __init__(self, case, stage="B_PREPARATION", *, initialize=True):
+    def __init__(self, case, stage="B_PREPARATION", *, initialize=True, effective_factory=None):
         self.case = case
         self.stack = ExitStack()
         case.addCleanup(self.stack.close)
@@ -135,7 +135,9 @@ class OwnerHookFixture:
         s._inventory_active_probe, s._inventory_probe_history = None, ()
         s.phase, s.closed = "HELD_VERIFIED", False
         s.native_verified = s.native_route_verified = s.native_balancer_verified = True
-        s.expected, s.core_birth = ({"unit": "effective"}, "a" * 64), {"core": 1}
+        # Pin the prepared inventory before the clock authority signs off on the window.
+        effective = {"unit": "effective"} if effective_factory is None else effective_factory()
+        s.expected, s.core_birth = (effective, "a" * 64), {"core": 1}
         s.window["expected_effective_sha256"] = digest(s.expected[0])
         facts = bind_temporal_inputs(self.scope, s.window, self.saas_scope)
         authority = replace(authority, temporal_inputs_sha256=digest(vars(facts)))

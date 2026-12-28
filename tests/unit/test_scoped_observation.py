@@ -31,10 +31,7 @@ class ProbeTests(unittest.TestCase):
                 config["network"]["subscription"]["edge_v1"] = True
             return config, template, scope
         def prepared(*args, **kw):
-            f = device(*args, **kw)
-            f.session.expected = (self.effective, "a" * 64)
-            f.session.current.return_value = self.effective
-            return f
+            return device(*args, effective_factory=lambda: self.effective, **kw)
         with mock.patch.object(one_access_device, "fixture", fixture), mock.patch.object(
                 identity, "OwnerHookFixture", prepared):
             identity.IdentityTests.setUp(self)
@@ -257,3 +254,7 @@ class ProbeTests(unittest.TestCase):
                 self.e.refresh_initial_inventory()
             edge.assert_not_called()
         self.assertFalse(self.pending or self.cli_calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

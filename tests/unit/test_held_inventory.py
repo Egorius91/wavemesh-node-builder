@@ -27,7 +27,7 @@ class HeldTests(unittest.TestCase):
             f, reader = s.device, s._inventory_reader
             s._inventory_reader = None
             s.phase = "NEW"
-            s.window["expected_effective_sha256"] = digest(s.expected[0])
+            self.assertEqual(s.window["expected_effective_sha256"], digest(s.expected[0]))
             self.holder = HeldInventory(s, f.deadline)
             # Platform substitutes the four native observers and proof input.
             # No stop/save/start, no operation on an actual descriptor.
@@ -191,3 +191,7 @@ class HeldTests(unittest.TestCase):
             self.holder.take_local_return()
         self.assertTrue(self.root.unknown)
         self.verify_pending()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -48,3 +48,7 @@ class TermsTests(unittest.TestCase):
         self.assertTrue(f.deadline.unknown)
         self.assertFalse(f.transport.api_json.called)
         self.assertFalse((f.journal / "execution.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

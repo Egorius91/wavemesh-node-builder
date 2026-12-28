@@ -1,13 +1,17 @@
-"""Whole first B path on synthetic Windows boundaries. No network or spawned code."""
+"""Whole first B path with synthetic I/O boundaries. No network or spawned code."""
 from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 import json
 import os
 from pathlib import Path
 import stat
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "agent"), str(ROOT / "scripts/lib")]
 
 import access_runtime as runtime
 import initial_empty as empty
@@ -77,6 +81,8 @@ class EmptyBTests(unittest.TestCase):
             raise BlockingIOError()
         os_stub = SimpleNamespace(name=os.name, fstat=lambda _: SimpleNamespace(st_mode=stat.S_IFIFO, st_dev=11, st_ino=12),
             getppid=lambda: f.birth["pid"], get_blocking=lambda _: False, read=read)
+        if os.name == "posix":
+            os_stub.geteuid = os.geteuid  # Keep the actual store ownership check.
         system = SimpleNamespace(platform="linux")
         sockets = SimpleNamespace(AF_INET=2, SOCK_STREAM=1, socket=lambda *a: Stream())
         paths = Path.read_text
@@ -195,3 +201,7 @@ class EmptyBTests(unittest.TestCase):
         self.assertEqual(before, self.fence.read_bytes())
         self.assertEqual(f.events.count("material"), 1)
         self.assertEqual(len(self.controls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

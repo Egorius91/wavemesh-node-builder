@@ -270,3 +270,7 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(len(self.streams), 1)
         self.assertFalse(self.streams[0].sent)
         self.assertTrue(self.streams[0].closed and self.root.unknown)
+
+
+if __name__ == "__main__":
+    unittest.main()
